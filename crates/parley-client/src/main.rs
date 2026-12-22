@@ -232,7 +232,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- connect (TOFU) ---
     let (pin, hosts_path) = cert::load_pin(&pin_key)?;
-    let (endpoint, seen) = cert::build_endpoint(pin.clone());
+    let (endpoint, seen) = cert::build_endpoint_for(addr, pin.clone());
     let connecting = endpoint.connect(addr, &server_name)?;
     // A changed certificate is the one connect failure the user has to act
     // on, so report it as a decision (both digests, the file that holds

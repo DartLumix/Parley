@@ -143,25 +143,54 @@ pub fn download_chat_file(session_id: u32, file_id: u64, path: String) -> Result
                     .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
             }
         }
-        let mut out = tokio::fs::File::create(target)
-            .await
-            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut left = reply.size;
-        while left > 0 {
-            let want = buf.len().min(left as usize);
-            let read = rx
-                .read(&mut buf[..want])
+        // Write to a sibling temp file and replace the destination only
+        // after every byte arrived. An interrupted download must not
+        // truncate a file the user already had at that path.
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let tmp = target.with_file_name(format!(".{name}.{file_id}.{}.part", std::process::id()));
+        let result: Result<u64, String> = async {
+            let mut out = tokio::fs::File::create(&tmp)
                 .await
-                .map_err(|e| format!("download: {e}"))?
-                .ok_or_else(|| "the download ended early".to_string())?;
-            out.write_all(&buf[..read])
-                .await
-                .map_err(|e| format!("write: {e}"))?;
-            left -= read as u64;
+                .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut left = reply.size;
+            while left > 0 {
+                let want = buf.len().min(left as usize);
+                let read = timeout(Duration::from_secs(30), rx.read(&mut buf[..want]))
+                    .await
+                    .map_err(|_| "the download timed out".to_string())?
+                    .map_err(|e| format!("download: {e}"))?
+                    .ok_or_else(|| "the download ended early".to_string())?;
+                out.write_all(&buf[..read])
+                    .await
+                    .map_err(|e| format!("write: {e}"))?;
+                left -= read as u64;
+            }
+            out.flush().await.map_err(|e| format!("finish: {e}"))?;
+            drop(out);
+            if let Err(e) = tokio::fs::rename(&tmp, target).await {
+                // Windows refuses to rename over an existing file.
+                if target.is_file() {
+                    tokio::fs::remove_file(target)
+                        .await
+                        .map_err(|e| format!("cannot replace {}: {e}", target.display()))?;
+                    tokio::fs::rename(&tmp, target)
+                        .await
+                        .map_err(|e| format!("cannot save {}: {e}", target.display()))?;
+                } else {
+                    return Err(format!("cannot save {}: {e}", target.display()));
+                }
+            }
+            Ok(reply.size)
         }
-        out.flush().await.map_err(|e| format!("finish: {e}"))?;
-        Ok(reply.size)
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result
     })
 }
 
@@ -340,9 +369,9 @@ fn download_to_new_file(
             let mut left = reply.size;
             while left > 0 {
                 let want = buf.len().min(left as usize);
-                let read = rx
-                    .read(&mut buf[..want])
+                let read = timeout(Duration::from_secs(30), rx.read(&mut buf[..want]))
                     .await
+                    .map_err(|_| "the download timed out".to_string())?
                     .map_err(|e| format!("download: {e}"))?
                     .ok_or_else(|| "the download ended early".to_string())?;
                 out.write_all(&buf[..read])

@@ -2,6 +2,7 @@
 //! Deliberately does NOT depend on parley-server — the fingerprint and
 //! ALPN derivations are duplicated here (see note in build_endpoint).
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -119,7 +120,13 @@ fn rewrite_pins(path: &Path, server: &str, fingerprint: Option<&str>) -> Result<
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    std::fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))
+    // Atomic replace: a crash mid-write must not truncate the trust store.
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("install {}: {e}", path.display())
+    })
 }
 
 /// Why a handshake failed, in the terms the person on the other end needs,
@@ -214,8 +221,29 @@ impl ServerCertVerifier for TofuVerifier {
 }
 
 /// Client endpoint + the slot the verifier drops the presented
-/// fingerprint into (read it after connecting).
+/// fingerprint into (read it after connecting). Selects the socket
+/// family from the resolved target address; the legacy helper below
+/// keeps the IPv4 bind for callers that have no target yet.
+pub fn build_endpoint_for(
+    addr: SocketAddr,
+    pinned: Option<String>,
+) -> (quinn::Endpoint, Arc<Mutex<Option<String>>>) {
+    let bind: SocketAddr = if addr.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    build_endpoint_bound(bind, pinned)
+}
+
 pub fn build_endpoint(pinned: Option<String>) -> (quinn::Endpoint, Arc<Mutex<Option<String>>>) {
+    build_endpoint_bound(SocketAddr::from(([0u8; 4], 0)), pinned)
+}
+
+fn build_endpoint_bound(
+    bind: SocketAddr,
+    pinned: Option<String>,
+) -> (quinn::Endpoint, Arc<Mutex<Option<String>>>) {
     // Cargo feature unification can enable both `ring` and `aws-lc-rs` on
     // rustls (the MoQ dependency enables the latter through its default
     // features). Without an explicit choice, `ClientConfig::builder()`
@@ -261,8 +289,7 @@ pub fn build_endpoint(pinned: Option<String>) -> (quinn::Endpoint, Arc<Mutex<Opt
         QuicClientConfig::try_from(crypto).expect("valid client config"),
     ));
     config.transport_config(Arc::new(transport));
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("valid bind addr"))
-        .expect("bind client endpoint");
+    let mut endpoint = quinn::Endpoint::client(bind).expect("bind client endpoint");
     endpoint.set_default_client_config(config);
     (endpoint, seen)
 }

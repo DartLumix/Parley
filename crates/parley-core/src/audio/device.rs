@@ -112,17 +112,34 @@ fn preferred_from(
     ranges: &[cpal::SupportedStreamConfigRange],
     direction: &str,
 ) -> cpal::SupportedStreamConfig {
-    let capable = ranges.iter().any(|r| {
-        r.channels() == default.channels()
+    let covers = |r: &cpal::SupportedStreamConfigRange| {
+        r.channels() > 0
             && r.min_sample_rate().0 <= PREFERRED_RATE
             && r.max_sample_rate().0 >= PREFERRED_RATE
-    });
-    if capable {
-        // Only the rate changes; format/channels/buffer stay the default's.
-        // Never inherit a range's sample_format — enumeration order can
-        // surface odd ones (I8 here).
+    };
+    // Prefer the default channel count so mono/stereo layout is unchanged.
+    // Some devices only expose 48 kHz at another channel count (for
+    // example a mono headset or a stereo-only 44.1 kHz default); using
+    // that range is better than refusing to start voice. The callback
+    // code downmixes/duplicates any channel count, and the stream builds
+    // as f32 regardless of the default's advertised sample format.
+    let chosen = ranges
+        .iter()
+        .find(|r| r.channels() == default.channels() && covers(r))
+        .or_else(|| ranges.iter().find(|r| covers(r)));
+    if let Some(range) = chosen {
+        let channels = range.channels();
+        if channels != default.channels() {
+            eprintln!(
+                "parley: {} default is {} ch, using {} ch at {} Hz",
+                direction,
+                default.channels(),
+                channels,
+                PREFERRED_RATE
+            );
+        }
         return cpal::SupportedStreamConfig::new(
-            default.channels(),
+            channels,
             cpal::SampleRate(PREFERRED_RATE),
             *default.buffer_size(),
             default.sample_format(),
@@ -188,6 +205,64 @@ mod tests {
         std::env::var("PARLEY_AUDIO")
             .map(|v| v == "1")
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn preferred_from_finds_48k_at_another_channel_count() {
+        let default = cpal::SupportedStreamConfig::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SupportedBufferSize::Unknown,
+            cpal::SampleFormat::F32,
+        );
+        let ranges = [
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                cpal::SampleRate(44_100),
+                cpal::SampleRate(44_100),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::F32,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                cpal::SampleRate(16_000),
+                cpal::SampleRate(48_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::I16,
+            ),
+        ];
+        let picked = preferred_from(default, &ranges, "output");
+        assert_eq!(picked.sample_rate().0, PREFERRED_RATE);
+        assert_eq!(picked.channels(), 1);
+    }
+
+    #[test]
+    fn preferred_from_keeps_same_channels_when_available() {
+        let default = cpal::SupportedStreamConfig::new(
+            2,
+            cpal::SampleRate(44_100),
+            cpal::SupportedBufferSize::Unknown,
+            cpal::SampleFormat::F32,
+        );
+        let ranges = [
+            cpal::SupportedStreamConfigRange::new(
+                1,
+                cpal::SampleRate(16_000),
+                cpal::SampleRate(48_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::F32,
+            ),
+            cpal::SupportedStreamConfigRange::new(
+                2,
+                cpal::SampleRate(16_000),
+                cpal::SampleRate(48_000),
+                cpal::SupportedBufferSize::Unknown,
+                cpal::SampleFormat::F32,
+            ),
+        ];
+        let picked = preferred_from(default, &ranges, "output");
+        assert_eq!(picked.sample_rate().0, PREFERRED_RATE);
+        assert_eq!(picked.channels(), 2);
     }
 
     #[test]

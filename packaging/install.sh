@@ -47,9 +47,9 @@ if command -v ldd >/dev/null 2>&1; then
         echo "Missing shared libraries:" >&2
         echo "$missing" | sed 's/^/  /' >&2
         echo >&2
-        echo "Debian/Ubuntu: sudo apt install libgtk-3-0 libpipewire-0.3-0 libasound2 libstdc++6" >&2
-        echo "Arch:          sudo pacman -S gtk3 pipewire alsa-lib" >&2
-        echo "Fedora:        sudo dnf install gtk3 pipewire-libs alsa-lib" >&2
+        echo "Debian/Ubuntu: sudo apt install libgtk-3-0 libayatana-appindicator3-1 libpipewire-0.3-0 libasound2 libstdc++6" >&2
+        echo "Arch:          sudo pacman -S gtk3 libayatana-appindicator pipewire alsa-lib" >&2
+        echo "Fedora:        sudo dnf install gtk3 libayatana-appindicator-gtk3 pipewire-libs alsa-lib" >&2
         exit 1
     fi
 fi

@@ -94,9 +94,14 @@ impl ShareKind {
 }
 
 /// One encoded H.264 access unit. `keyframe` starts a new MoQ group.
+/// Timestamp and duration are stamped when the capture thread enqueues
+/// the frame, not when the writer drains its queue: a burst drain then
+/// keeps the real capture cadence instead of compressing timestamps.
 pub struct VideoFrame {
     pub keyframe: bool,
     pub data: Vec<u8>,
+    pub timestamp: moq_net::Timestamp,
+    pub duration_micros: u64,
 }
 
 /// One encoded Opus packet plus its source sample clock. Timestamps must
@@ -115,6 +120,8 @@ pub struct MoqVideoPublisher {
     audio: Option<mpsc::Sender<AudioPacket>>,
     bandwidth: Arc<AtomicU64>,
     join_idr: Arc<AtomicBool>,
+    /// Configured frame rate in thousandths, used for per-frame duration.
+    fps_milli: Arc<AtomicU64>,
     catalog: moq_mux::catalog::Producer,
     // The spawned origin driver finishes when every producer handle drops.
     // Keep one for the share's lifetime; the session and the broadcast are
@@ -203,6 +210,12 @@ impl MoqVideoPublisher {
             )
             .map_err(|e| format!("moq video rendition: {e}"))?;
 
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let closed = Arc::new(AtomicBool::new(false));
+        let fps_milli = Arc::new(AtomicU64::new(
+            u64::from(controller.target_fps().max(1)) * 1000,
+        ));
+
         let mut audio_out = None;
         if with_audio {
             let audio_track = broadcast
@@ -219,7 +232,13 @@ impl MoqVideoPublisher {
                 .map_err(|e| format!("moq audio rendition: {e}"))?;
             let (tx, rx) = mpsc::channel(AUDIO_QUEUE);
             audio_out = Some(tx);
-            tokio::spawn(audio_writer(audio, rx, catalog.clock()));
+            tokio::spawn(audio_writer(
+                audio,
+                rx,
+                catalog.clock(),
+                closed.clone(),
+                shutdown_rx.clone(),
+            ));
         }
 
         broadcast
@@ -229,14 +248,12 @@ impl MoqVideoPublisher {
         let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE);
         let bandwidth = Arc::new(AtomicU64::new(0));
         let join_idr = Arc::new(AtomicBool::new(false));
-        let closed = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
         tokio::spawn(video_writer(
             video,
             video_rx,
-            catalog.clock(),
             closed.clone(),
+            shutdown_rx.clone(),
         ));
         tokio::spawn(watch_demand(
             broadcast.demand(),
@@ -255,6 +272,7 @@ impl MoqVideoPublisher {
             audio: audio_out,
             bandwidth,
             join_idr,
+            fps_milli,
             catalog: catalog.clone(),
             _origin: origin,
             _broadcast: broadcast,
@@ -269,9 +287,13 @@ impl MoqVideoPublisher {
         if data.is_empty() || self.closed.load(Ordering::Relaxed) {
             return false;
         }
+        let fps_milli = self.fps_milli.load(Ordering::Relaxed).max(1);
+        let duration_micros = (1_000_000_000u64 / fps_milli).clamp(1_000, 1_000_000);
         match self.video.try_send(VideoFrame {
             keyframe,
             data: data.to_vec(),
+            timestamp: self.catalog.clock().now(),
+            duration_micros,
         }) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -370,6 +392,10 @@ impl MoqVideoPublisher {
     /// Keep the catalog's frame-rate hint in step with a live cap change
     /// (the manage-stream dialog can change the rate mid-share).
     pub fn set_video_framerate(&mut self, fps: f64) {
+        if fps.is_finite() && fps > 0.0 {
+            self.fps_milli
+                .store((fps * 1000.0).round().max(1.0) as u64, Ordering::Relaxed);
+        }
         let _ = self.catalog.mutate(|catalog| {
             if let Some(video) = catalog.video.renditions.get_mut("video") {
                 video.framerate = Some(fps);
@@ -382,26 +408,38 @@ impl MoqVideoPublisher {
     }
 }
 
+async fn shutdown_requested(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    // wait_for also resolves when the sender is dropped, so a vanished
+    // publisher always wakes its tasks.
+    let _ = shutdown.wait_for(|value| *value).await;
+}
+
 async fn video_writer(
     mut video: moq_mux::container::Producer<
         moq_mux::catalog::hang::Container,
         hang::catalog::VideoConfig,
     >,
     mut rx: mpsc::Receiver<VideoFrame>,
-    clock: moq_mux::Clock,
     closed: Arc<AtomicBool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    while let Some(frame) = rx.recv().await {
-        let timestamp = clock.now();
-        let duration = moq_net::Timestamp::from_micros(16_667).ok();
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = shutdown_requested(&mut shutdown) => break,
+            frame = rx.recv() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
+        let duration = moq_net::Timestamp::from_micros(frame.duration_micros).ok();
         if let Err(e) = video.write(Frame {
-            timestamp,
+            timestamp: frame.timestamp,
             duration,
             payload: Bytes::from(frame.data),
             keyframe: frame.keyframe,
         }) {
             eprintln!("share: MoQ video write failed: {e}");
-            closed.store(true, Ordering::Relaxed);
             break;
         }
     }
@@ -418,13 +456,23 @@ async fn audio_writer(
     >,
     mut rx: mpsc::Receiver<AudioPacket>,
     clock: moq_mux::Clock,
+    closed: Arc<AtomicBool>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut frames = 0u32;
     // Anchor the encoder's sample clock to the moment the first packet is
     // written. Every later timestamp is derived from the sample count, so a
     // burst drain stays on one continuous, monotonic timeline.
     let mut anchor: Option<(u64, u32)> = None;
-    while let Some(packet) = rx.recv().await {
+    loop {
+        let packet = tokio::select! {
+            biased;
+            _ = shutdown_requested(&mut shutdown) => break,
+            packet = rx.recv() => match packet {
+                Some(packet) => packet,
+                None => break,
+            },
+        };
         let keyframe = frames.is_multiple_of(AUDIO_GROUP_FRAMES);
         let duration = moq_net::Timestamp::from_micros(20_000).ok();
         let (base_micros, first_samples) = *anchor
@@ -445,6 +493,7 @@ async fn audio_writer(
         }
         frames = frames.wrapping_add(1);
     }
+    closed.store(true, Ordering::Relaxed);
 }
 
 /// Map the encoder's per-channel sample clock onto the broadcast clock.
@@ -466,7 +515,7 @@ async fn watch_demand(
 ) {
     loop {
         let used = tokio::select! {
-            _ = shutdown.changed() => break,
+            _ = shutdown_requested(&mut shutdown) => break,
             used = demand.used() => used,
         };
         if used.is_err() {
@@ -474,7 +523,7 @@ async fn watch_demand(
         }
         flag.store(true, Ordering::Relaxed);
         let unused = tokio::select! {
-            _ = shutdown.changed() => break,
+            _ = shutdown_requested(&mut shutdown) => break,
             unused = demand.unused() => unused,
         };
         if unused.is_err() {
@@ -499,7 +548,7 @@ async fn watch_bandwidth(
             // otherwise this task would keep a dead share's QUIC session
             // (and its socket) open forever.
             _ = connection.closed() => break,
-            _ = shutdown.changed() => break,
+            _ = shutdown_requested(&mut shutdown) => break,
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                 if let Some(rate) = estimate.peek() {
                     bandwidth.store(rate.as_bps(), Ordering::Relaxed);
@@ -569,6 +618,10 @@ pub async fn spawn_room_subscriber(
 ) -> Result<(), String> {
     let url = endpoint.room_url(room_id)?;
     let own_user_id = endpoint.user_id;
+    // Invalidate the previous room's cleanup before this room starts. A
+    // quick room switch can leave the old subscriber task finishing; its
+    // exit must not clear frames belonging to this newer generation.
+    let room_generation = hub.new_room_generation();
     let parsed = url::Url::parse(&url).map_err(|e| format!("moq url: {e}"))?;
     let mut config = moq_tokio::connect::Config::default();
     config.url = Some(parsed.clone());
@@ -603,7 +656,7 @@ pub async fn spawn_room_subscriber(
             tokio::select! {
                 // Leaving voice/changing rooms must close this subscription,
                 // or the old room keeps decoding into the same hub and mixer.
-                _ = stop.changed() => break,
+                _ = shutdown_requested(&mut stop) => break,
                 update = announcements.next() => {
                     let Some(update) = update else { break };
                     let path = update.prefix.as_str().to_string();
@@ -621,8 +674,17 @@ pub async fn spawn_room_subscriber(
                         continue;
                     }
                     if update.kind.is_active() {
-                        if readers.contains_key(&path) {
-                            continue;
+                        if let Some(handles) = readers.get(&path) {
+                            // Keep an existing active subscription while at
+                            // least one reader is alive; let a dead one retry.
+                            if handles.iter().any(|handle| !handle.is_finished()) {
+                                continue;
+                            }
+                        }
+                        if let Some(old) = readers.remove(&path) {
+                            for handle in old {
+                                handle.abort();
+                            }
                         }
                         let broadcast = match origin
                             .consume()
@@ -673,6 +735,10 @@ pub async fn spawn_room_subscriber(
                             }
                         }
                         let _ = kind;
+                        if handles.is_empty() {
+                            eprintln!("moq: no readable track in {path}");
+                            continue;
+                        }
                         readers.insert(path.clone(), handles);
                     } else if let Some(handles) = readers.remove(&path) {
                         for handle in handles {
@@ -691,7 +757,7 @@ pub async fn spawn_room_subscriber(
                 handle.abort();
             }
         }
-        hub.clear();
+        hub.clear_room_generation(room_generation);
     });
 
     Ok(())

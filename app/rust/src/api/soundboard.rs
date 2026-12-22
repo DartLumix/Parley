@@ -318,9 +318,13 @@ async fn download_sound(
         // Presence moved while we asked; the next broadcast retries.
         return Ok(());
     }
+    if reply.size > 1024 * 1024 {
+        return Err("the server sent an oversized sound".into());
+    }
     let mut bytes = vec![0u8; reply.size as usize];
-    rx.read_exact(&mut bytes)
+    timeout(Duration::from_secs(20), rx.read_exact(&mut bytes))
         .await
+        .map_err(|_| "the sound download timed out".to_string())?
         .map_err(|e| format!("sound bytes: {e}"))?;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -329,14 +333,26 @@ async fn download_sound(
     }
     // Publish only a complete file: a prefetch and an on-demand fetch
     // can race for the same revision, and a player must never read a
-    // half-written cue.
-    let tmp = path.with_extension("part");
-    tokio::fs::write(&tmp, &bytes)
-        .await
-        .map_err(|e| format!("cache write: {e}"))?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|e| format!("cache publish: {e}"))?;
+    // half-written cue. A unique temp name keeps those two writers from
+    // sharing one partial file.
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sound.mp3");
+    let tmp = path.with_file_name(format!(".{stem}.{}.{seq}.part", std::process::id()));
+    if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("cache write: {e}"));
+    }
+    if let Err(e) = tokio::fs::rename(&tmp, path).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        // Another writer may have published the same revision first.
+        if !path.is_file() {
+            return Err(format!("cache publish: {e}"));
+        }
+    }
     Ok(())
 }
 

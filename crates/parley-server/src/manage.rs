@@ -96,6 +96,9 @@ pub async fn handle(
                     Err(e) => return fail(e),
                 },
             };
+            if u.password.len() > 256 {
+                return fail("password is too long");
+            }
             let password = (!u.password.is_empty()).then_some(u.password.as_str());
             let role = (new_role != target.role).then_some(new_role);
             if username.is_none() && password.is_none() && role.is_none() {

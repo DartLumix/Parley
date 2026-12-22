@@ -1,5 +1,5 @@
 import 'dart:async';
-import 'dart:io' show File;
+import 'dart:io' show File, Platform;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -12,12 +12,15 @@ import 'rust/api/login.dart' as login_api;
 import 'rust/api/players.dart';
 import 'rust/api/session.dart';
 import 'rust/api/settings.dart' as settings_api;
+import 'rust/api/shortcuts.dart' as shortcuts_api;
 import 'rust/api/soundboard.dart' as soundboard_api;
 import 'rust/api/video.dart' as video_api;
 import 'notifications.dart';
 import 'platform/android_platform.dart';
 import 'platform/external_open.dart';
+import 'shortcuts.dart';
 import 'theme.dart';
+import 'tray.dart';
 import 'update/notes.dart' as notes;
 import 'widgets/attachment_viewer.dart';
 import 'widgets/fullscreen_share.dart';
@@ -265,6 +268,9 @@ class _HomePageState extends State<HomePage> {
   bool _shareAudioPolling = false;
   bool _manageShareOpen = false;
   Future<void> _shareUpdateQueue = Future<void>.value();
+  Timer? _trayTimer;
+  StreamSubscription<String>? _shortcutEvents;
+  String? _appliedShortcuts;
   bool _hwEncodeSupported = false;
   bool _cameraShareSupported = false;
   // False in builds without the capture backend: viewing shares still
@@ -290,6 +296,11 @@ class _HomePageState extends State<HomePage> {
     chatNotifications: true,
     autoDownloadMaxMb: 0,
     autoDownloadDir: '',
+    systemTray: false,
+    shortcutToggleMute: '',
+    shortcutToggleDeafen: '',
+    shortcutToggleAfk: '',
+    shortcutCloseStream: '',
   );
   // The sharer's own preview texture (Rust creates it once per process).
   video_api.SharePreview? _preview;
@@ -342,6 +353,32 @@ class _HomePageState extends State<HomePage> {
       }
       return null;
     });
+    if (traySupported) {
+      trayChannel.setMethodCallHandler((call) async {
+        if (call.method == 'action') {
+          await _handleTrayAction(call.arguments);
+        }
+        return null;
+      });
+    }
+    if (shortcutsSupported) {
+      shortcutsChannel.setMethodCallHandler((call) async {
+        if (call.method == 'trigger' && call.arguments is String) {
+          await _handleShortcut(call.arguments as String);
+        }
+        return null;
+      });
+      if (Platform.isLinux) {
+        _shortcutEvents = shortcuts_api
+            .globalShortcutEvents()
+            .listen(
+              (id) => unawaited(_handleShortcut(id)),
+              onError: (Object e) {
+                debugPrint('shortcuts: event stream error: $e');
+              },
+            );
+      }
+    }
     _liveness = Timer.periodic(
       const Duration(seconds: 1),
       (_) => _checkAlive(),
@@ -396,6 +433,12 @@ class _HomePageState extends State<HomePage> {
     // process either way; only the Disconnect button forgets the login.
     windowChannel.setMethodCallHandler(null);
     notificationsChannel.setMethodCallHandler(null);
+    _trayTimer?.cancel();
+    _trayTimer = null;
+    if (traySupported) trayChannel.setMethodCallHandler(null);
+    if (shortcutsSupported) shortcutsChannel.setMethodCallHandler(null);
+    _shortcutEvents?.cancel();
+    _shortcutEvents = null;
     _clearShareSettings(publish: false);
     _shareAudioState.dispose();
     _liveness.cancel();
@@ -720,6 +763,7 @@ class _HomePageState extends State<HomePage> {
     }
     _muteAllShares();
     _syncScreenWatch();
+    _scheduleTraySync();
     // Clean the dead registry entry (a manual Disconnect may have
     // raced us — ignore).
     try {
@@ -765,6 +809,7 @@ class _HomePageState extends State<HomePage> {
         _session = s;
         _status = 'connected: user ${s.userId} @ ${s.server}';
       });
+      _scheduleTraySync();
       // Every login returns a fresh token: remember this one, so the next
       // launch (and every reconnect) uses it instead of the password.
       await _rememberLogin(s);
@@ -796,7 +841,10 @@ class _HomePageState extends State<HomePage> {
         await _offerTrust();
       }
     } finally {
-      if (mounted) setState(() => _connecting = false);
+      if (mounted) {
+        setState(() => _connecting = false);
+        _scheduleTraySync();
+      }
     }
   }
 
@@ -1011,6 +1059,7 @@ class _HomePageState extends State<HomePage> {
     });
     setWindowFullscreen(false);
     _syncScreenWatch();
+    _scheduleTraySync();
   }
 
   // --- fullscreen: a real window mode, with only the two controls the
@@ -1304,6 +1353,8 @@ class _HomePageState extends State<HomePage> {
         _screenShareSupported = canShare;
         _cameraShareSupported = canCamera;
       });
+      _scheduleTraySync();
+      unawaited(_applyShortcutsIfChanged());
       // The threshold may have just been turned on (first load or after
       // returning from Settings): fetch anything already in the chat.
       _autoDownloadAttachments(_chat);
@@ -1318,6 +1369,8 @@ class _HomePageState extends State<HomePage> {
   Future<void> _saveSettings(settings_api.AppSettings next) async {
     final prev = _settings;
     setState(() => _settings = next);
+    _scheduleTraySync();
+    unawaited(_applyShortcutsIfChanged());
     try {
       await settings_api.save(settings: next);
     } catch (e) {
@@ -1326,6 +1379,8 @@ class _HomePageState extends State<HomePage> {
         _settings = prev;
         _status = 'could not save settings: $e';
       });
+      _scheduleTraySync();
+      unawaited(_applyShortcutsIfChanged());
     }
   }
 
@@ -1504,6 +1559,11 @@ class _HomePageState extends State<HomePage> {
         chatNotifications: _settings.chatNotifications,
         autoDownloadMaxMb: _settings.autoDownloadMaxMb,
         autoDownloadDir: _settings.autoDownloadDir,
+        systemTray: _settings.systemTray,
+        shortcutToggleMute: _settings.shortcutToggleMute,
+        shortcutToggleDeafen: _settings.shortcutToggleDeafen,
+        shortcutToggleAfk: _settings.shortcutToggleAfk,
+        shortcutCloseStream: _settings.shortcutCloseStream,
       ),
     );
     if (on && _preview == null && _sharing) await _loadPreview();
@@ -1579,6 +1639,11 @@ class _HomePageState extends State<HomePage> {
             chatNotifications: _settings.chatNotifications,
             autoDownloadMaxMb: _settings.autoDownloadMaxMb,
             autoDownloadDir: _settings.autoDownloadDir,
+            systemTray: _settings.systemTray,
+            shortcutToggleMute: _settings.shortcutToggleMute,
+            shortcutToggleDeafen: _settings.shortcutToggleDeafen,
+            shortcutToggleAfk: _settings.shortcutToggleAfk,
+            shortcutCloseStream: _settings.shortcutCloseStream,
           ),
         ),
       );
@@ -1845,6 +1910,7 @@ class _HomePageState extends State<HomePage> {
       if (AndroidPlatform.supported) {
         await AndroidPlatform.stopShareService();
       }
+      _scheduleTraySync();
     }
   }
 
@@ -2307,6 +2373,7 @@ class _HomePageState extends State<HomePage> {
       default:
         break;
     }
+    _scheduleTraySync();
   }
 
   void _scrollChat() {
@@ -2354,6 +2421,7 @@ class _HomePageState extends State<HomePage> {
       limit: 50,
       beforeMessageId: BigInt.zero,
     );
+    _scheduleTraySync();
   }
 
   Future<void> _leaveChannel() async {
@@ -2369,6 +2437,7 @@ class _HomePageState extends State<HomePage> {
       _attachmentRequests.clear();
       _attachmentOpening.clear();
     });
+    _scheduleTraySync();
   }
 
   /// A personal join/leave cue when the user uploaded one, the default
@@ -3856,6 +3925,244 @@ class _HomePageState extends State<HomePage> {
     return tiles;
   }
 
+  /// Apply stored shortcut settings to the native side only when they
+  /// changed, so returning from Settings does not re-open the desktop
+  /// portal's shortcut dialog for the same bindings.
+  Future<void> _applyShortcutsIfChanged() async {
+    if (!shortcutsSupported) return;
+    final s = _settings;
+    final signature =
+        '${s.shortcutToggleMute}|${s.shortcutToggleDeafen}|'
+        '${s.shortcutToggleAfk}|${s.shortcutCloseStream}';
+    if (signature == _appliedShortcuts) return;
+    final previous = _appliedShortcuts;
+    _appliedShortcuts = signature;
+    final error = await applyGlobalShortcuts(s);
+    if (error != null) {
+      if (_appliedShortcuts == signature) _appliedShortcuts = previous;
+      debugPrint('shortcuts: $error');
+    }
+  }
+
+  /// Handle one activation from the portal stream (Linux) or the Win32
+  /// runner. Shortcuts only act while the app has a live session; audio
+  /// and AFK controls follow the same in-channel rule as the main bar.
+  Future<void> _handleShortcut(String id) async {
+    if (!mounted) return;
+    final inVoice =
+        _session != null && _joinedChannelId != null && !_connecting;
+    switch (id) {
+      case shortcutToggleMute:
+        if (inVoice && !_outputMuted && _afkStatus == null) await _toggleMic();
+      case shortcutToggleDeafen:
+        if (inVoice) await _toggleHeadphones();
+      case shortcutToggleAfk:
+        if (inVoice) await _toggleAfkQuick();
+      case shortcutCloseStream:
+        if (_sharing) await _stopShare();
+      default:
+        break;
+    }
+    _scheduleTraySync();
+  }
+
+  /// Enter AFK (muted, default "Away" note) or leave it, without asking
+  /// for a note: tray and shortcuts cannot show the dialog.
+  Future<void> _toggleAfkQuick() async {
+    if (_afkStatus != null) {
+      await _exitAfk();
+      return;
+    }
+    final session = _session;
+    if (session == null || _joinedChannelId == null || _connecting) return;
+    final me = session.userId;
+    const text = 'Away';
+    try {
+      if (!_micMuted) {
+        await setMicMuted(sessionId: session.sessionId, muted: true);
+      }
+      await setStatus(sessionId: session.sessionId, text: text);
+    } catch (e) {
+      if (mounted) setState(() => _status = 'away failed: $e');
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _afkStatus = text;
+      _micMuted = true;
+      _selfLevel = 0;
+      _mutedUsers.add(me);
+      _status = 'away';
+    });
+    _scheduleTraySync();
+  }
+
+  /// Start a camera share directly from the tray (no options dialog) with
+  /// the saved resolution/frame-rate caps. Video only, like the dialog's
+  /// camera mode.
+  Future<void> _startCameraShare() async {
+    final session = _session;
+    if (session == null ||
+        _joinedChannelId == null ||
+        _connecting ||
+        _sharing ||
+        !_cameraShareSupported) {
+      return;
+    }
+    _shareIsCamera = true;
+    _shareHeight = _settings.shareHeight;
+    _shareFps = _settings.shareFps;
+    _shareCameraOverlay = false;
+    _shareAudioOn = false;
+    _shareAudioKeys = {};
+    _shareAudioKnown.clear();
+    _shareAudioOffered.clear();
+    _publishShareAudioState();
+    try {
+      await startScreenShare(
+        sessionId: session.sessionId,
+        maxHeight: _settings.shareHeight,
+        maxFps: _settings.shareFps,
+        shareAudio: false,
+        audioPlayers: const [],
+        camera: true,
+        cameraOverlay: false,
+      );
+    } catch (e) {
+      _clearShareSettings();
+      _shareIsCamera = false;
+      if (mounted) setState(() => _status = 'share failed: $e');
+    }
+    _scheduleTraySync();
+  }
+
+  /// Tray dashboard actions (Linux/Windows runner -> parley/tray).
+  Future<void> _handleTrayAction(dynamic raw) async {
+    if (!mounted || raw is! Map) return;
+    final action = raw['action'];
+    if (action is! String) return;
+    final id = raw['id'];
+    final connected = _session != null;
+    final inVoice = connected && _joinedChannelId != null && !_connecting;
+    switch (action) {
+      case 'toggleMute':
+        if (inVoice && !_outputMuted && _afkStatus == null) await _toggleMic();
+      case 'toggleDeafen':
+        if (inVoice) await _toggleHeadphones();
+      case 'toggleAfk':
+        if (inVoice) await _toggleAfkQuick();
+      case 'shareScreen':
+        if (inVoice && _screenShareSupported && !_sharing) {
+          await _startShare();
+        }
+      case 'shareCamera':
+        if (inVoice && _cameraShareSupported && !_sharing) {
+          await _startCameraShare();
+        }
+      case 'manageStream':
+        if (_sharing) await _manageShare();
+      case 'stopShare':
+        if (_sharing) await _stopShare();
+      case 'joinChannel':
+        if (connected && id is String) {
+          for (final c in _channels) {
+            if (c.id.toString() == id && c.id != _joinedChannelId) {
+              await _joinChannel(c);
+              break;
+            }
+          }
+        }
+      case 'leaveChannel':
+        if (connected) await _leaveChannel();
+      case 'poke':
+        if (connected) {
+          final userId = id is int ? id : int.tryParse('$id');
+          if (userId != null) await _poke(userId);
+        }
+      default:
+        break;
+    }
+    _scheduleTraySync();
+  }
+
+  Map<String, Object?> _buildTrayState() {
+    final session = _session;
+    final connected = session != null;
+    final joined = _joinedChannelId;
+    String joinedName = '';
+    if (joined != null) {
+      for (final c in _channels) {
+        if (c.id == joined) {
+          joinedName = c.name;
+          break;
+        }
+      }
+    }
+    final status = !connected
+        ? 'Not connected'
+        : joined != null
+        ? 'In ${joinedName.isEmpty ? 'a channel' : joinedName}'
+              '${_ownName.isEmpty ? '' : ' as $_ownName'}'
+        : 'Online as ${_ownName.isEmpty ? 'user' : _ownName}';
+    final online = [..._presence]
+      ..sort(
+        (a, b) =>
+            a.username.toLowerCase().compareTo(b.username.toLowerCase()),
+      );
+    String channelNameFor(int userId) {
+      final id = _voiceChannel[userId];
+      if (id == null) return '';
+      for (final c in _channels) {
+        if (c.id == id) return c.name;
+      }
+      return '';
+    }
+
+    return {
+      'enabled': _settings.systemTray,
+      'connected': connected,
+      'inChannel': joined != null,
+      'status': status,
+      'username': connected ? _ownName : '',
+      'micMuted': _micMuted,
+      'deafened': _outputMuted,
+      'afk': _afkStatus != null,
+      'sharing': _sharing,
+      'sharingCamera': _shareIsCamera,
+      'canShareScreen': _screenShareSupported,
+      'canShareCamera': _cameraShareSupported,
+      'channels': [
+        for (final c in _channels)
+          {
+            'id': c.id.toString(),
+            'name': c.name,
+            'current': c.id == joined,
+          },
+      ],
+      'online': [
+        for (final u in online)
+          {
+            'id': u.userId,
+            'name': u.username,
+            'self': u.userId == session?.userId,
+            'channelId': _voiceChannel[u.userId]?.toString() ?? '',
+            'channelName': channelNameFor(u.userId),
+            'muted': _mutedUsers.contains(u.userId),
+            'status': _statuses[u.userId] ?? '',
+          },
+      ],
+    };
+  }
+
+  void _scheduleTraySync() {
+    if (!traySupported) return;
+    _trayTimer?.cancel();
+    _trayTimer = Timer(const Duration(milliseconds: 60), () {
+      if (!mounted) return;
+      unawaited(setTrayState(_buildTrayState()));
+    });
+  }
+
   Future<void> _toggleMic() async {
     final sessionId = _session?.sessionId;
     if (sessionId == null) return;
@@ -3887,6 +4194,7 @@ class _HomePageState extends State<HomePage> {
       }
       _status = next ? 'mic muted' : 'mic live';
     });
+    _scheduleTraySync();
   }
 
   /// AFK's amber, shared with the roster's away line.
@@ -3926,6 +4234,7 @@ class _HomePageState extends State<HomePage> {
       if (!next) _afkStatus = null;
       _status = next ? 'mic and sound muted' : 'mic and sound live';
     });
+    _scheduleTraySync();
   }
 
   /// Ask for the away note (the suggestion is prefilled and editable).
@@ -4000,6 +4309,7 @@ class _HomePageState extends State<HomePage> {
       _afkStatus = text;
       _status = 'away';
     });
+    _scheduleTraySync();
   }
 
   /// Leave AFK: normal again — live mic, audible output, no note.
@@ -4026,6 +4336,7 @@ class _HomePageState extends State<HomePage> {
       if (me != null) _mutedUsers.remove(me);
       _status = 'back';
     });
+    _scheduleTraySync();
   }
 
   // --- floating bottom bar: mute + AFK + headphone mute + share.

@@ -243,6 +243,9 @@ struct HubInner {
     /// refusal is logged once, not per datagram.
     refused_codec: HashSet<u32>,
     queue: VecDeque<VideoFrame>,
+    /// Room-subscription generation; let an old room's cleanup avoid
+    /// clearing frames that belong to a newer room.
+    generation: u64,
 }
 
 /// Multi-sender video receive hub. Shared as `SharedVideoReceiveHub`;
@@ -695,6 +698,11 @@ impl VideoReceiveHub {
     /// be better than a poisoned one. Cooldown-bounded so a stream that
     /// rejects everything does not reallocate per frame.
     fn reset_decoder(sender_id: u32, stream: &mut RecvStream) {
+        // A rebuilt decoder has no reference frames. Drop deltas until
+        // the next keyframe (and ask the sender for an IDR) instead of
+        // feeding it dependent frames it cannot decode.
+        stream.assembler.require_keyframe();
+        stream.stream_waiting_for_keyframe = true;
         let now = std::time::Instant::now();
         if let Some(last) = stream.last_reset
             && now.duration_since(last) < DECODER_RESET_COOLDOWN
@@ -753,10 +761,32 @@ impl VideoReceiveHub {
     /// old room would otherwise be displayed after the switch.
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap();
+        Self::clear_locked(&mut inner);
+    }
+
+    fn clear_locked(inner: &mut HubInner) {
         inner.streams.clear();
         inner.queue.clear();
         inner.stopped.clear();
         inner.refused_codec.clear();
+    }
+
+    /// Start a new room subscription generation and clear the old
+    /// room's state. Returns the token the subscriber passes to
+    /// [`Self::clear_room_generation`] on exit.
+    pub fn new_room_generation(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        inner.generation = inner.generation.wrapping_add(1);
+        Self::clear_locked(&mut inner);
+        inner.generation
+    }
+
+    /// Clear the hub only if `generation` is still the current room.
+    pub fn clear_room_generation(&self, generation: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.generation == generation {
+            Self::clear_locked(&mut inner);
+        }
     }
 
     /// Sender left voice entirely: drop state, forget stopped-state —
@@ -1003,6 +1033,25 @@ mod tests {
             hub.pop_frame(Duration::from_millis(500)).is_some(),
             "a new share must still be delivered"
         );
+    }
+
+    #[test]
+    fn old_room_generation_cannot_clear_new_room_frames() {
+        let mut enc = crate::video::create_encoder(320, 240).unwrap();
+        let (annexb, _) = enc.encode_bgra(&flat_bgra(320, 240, 40)).unwrap();
+        let dgs = fragment_frame(0, true, &annexb, 0, 0, 9);
+        let hub = VideoReceiveHub::new();
+        let old_room = hub.new_room_generation();
+        let new_room = hub.new_room_generation();
+        for p in payloads(&dgs) {
+            hub.push_datagram(5, &p);
+        }
+        // The old subscriber exits after the new one started: its cleanup
+        // must not erase the new room's queued frame.
+        hub.clear_room_generation(old_room);
+        assert!(hub.pop_frame(Duration::from_millis(200)).is_some());
+        hub.clear_room_generation(new_room);
+        assert_eq!(hub.senders().len(), 0);
     }
 
     #[test]

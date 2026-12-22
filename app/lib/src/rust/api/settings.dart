@@ -92,6 +92,22 @@ class AppSettings {
   /// Parley folder itself (the directory that holds `settings.toml`).
   final String autoDownloadDir;
 
+  /// Show the opt-in Parley tray dashboard (audio, sharing and channel
+  /// controls) on desktop systems. Off by default.
+  final bool systemTray;
+
+  /// Global shortcut that toggles the microphone mute; empty = off.
+  final String shortcutToggleMute;
+
+  /// Global shortcut that toggles deafen/output mute; empty = off.
+  final String shortcutToggleDeafen;
+
+  /// Global shortcut that toggles AFK; empty = off.
+  final String shortcutToggleAfk;
+
+  /// Global shortcut that stops our own screen/camera stream; empty = off.
+  final String shortcutCloseStream;
+
   const AppSettings({
     required this.hwEncode,
     required this.showSharePreview,
@@ -108,6 +124,11 @@ class AppSettings {
     required this.chatNotifications,
     required this.autoDownloadMaxMb,
     required this.autoDownloadDir,
+    required this.systemTray,
+    required this.shortcutToggleMute,
+    required this.shortcutToggleDeafen,
+    required this.shortcutToggleAfk,
+    required this.shortcutCloseStream,
   });
 
   static Future<AppSettings> default_() =>
@@ -129,7 +150,12 @@ class AppSettings {
       pokeNotifications.hashCode ^
       chatNotifications.hashCode ^
       autoDownloadMaxMb.hashCode ^
-      autoDownloadDir.hashCode;
+      autoDownloadDir.hashCode ^
+      systemTray.hashCode ^
+      shortcutToggleMute.hashCode ^
+      shortcutToggleDeafen.hashCode ^
+      shortcutToggleAfk.hashCode ^
+      shortcutCloseStream.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -150,7 +176,12 @@ class AppSettings {
           pokeNotifications == other.pokeNotifications &&
           chatNotifications == other.chatNotifications &&
           autoDownloadMaxMb == other.autoDownloadMaxMb &&
-          autoDownloadDir == other.autoDownloadDir;
+          autoDownloadDir == other.autoDownloadDir &&
+          systemTray == other.systemTray &&
+          shortcutToggleMute == other.shortcutToggleMute &&
+          shortcutToggleDeafen == other.shortcutToggleDeafen &&
+          shortcutToggleAfk == other.shortcutToggleAfk &&
+          shortcutCloseStream == other.shortcutCloseStream;
 }
 
 /// The device names the settings page offers. Plain strings because they

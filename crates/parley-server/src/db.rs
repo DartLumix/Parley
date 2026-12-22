@@ -136,6 +136,41 @@ pub type AvatarRow = (Vec<u8>, String, u64);
 /// How long an unpinned message lives in an ephemeral channel.
 pub const EPHEMERAL_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
+/// Session tokens expire after this many days; the same cutoff is used
+/// by verification (so expiry is enforced immediately) and by the purge.
+const SESSION_TTL_DAYS: i64 = 30;
+
+/// Username bounds shared by bootstrap, CLI and management paths.
+const MAX_USERNAME_CHARS: usize = 32;
+const MAX_PASSWORD_BYTES: usize = 256;
+
+fn validate_username(username: &str) -> Result<(), Error> {
+    if username.is_empty() {
+        return Err(Error::Internal("username cannot be empty".into()));
+    }
+    if username.chars().count() > MAX_USERNAME_CHARS {
+        return Err(Error::Internal(format!(
+            "username is longer than {MAX_USERNAME_CHARS} characters"
+        )));
+    }
+    if username.chars().any(char::is_control) {
+        return Err(Error::Internal(
+            "username cannot contain control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_password(password: &str) -> Result<(), Error> {
+    if password.is_empty() {
+        return Err(Error::Internal("password cannot be empty".into()));
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(Error::Internal("password is too long".into()));
+    }
+    Ok(())
+}
+
 /// The database holds password hashes and session tokens. SQLite creates
 /// it with the process umask (commonly 0644), which leaves both readable
 /// by every local account; the WAL sidecars inherit the database's mode.
@@ -178,6 +213,9 @@ impl Db {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // The server actor and CLI tools may open the same database at
+        // once. Wait briefly for a writer instead of failing with BUSY.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         restrict_database_files(path);
         // Seed the default channel only when the schema is created. The
@@ -236,6 +274,12 @@ impl Db {
                 bytes BLOB NOT NULL,
                 PRIMARY KEY (user_id, kind)
             );
+            CREATE TABLE IF NOT EXISTS sound_revisions (
+                user_id INTEGER NOT NULL,
+                kind INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                PRIMARY KEY (user_id, kind)
+            );
             ",
         )?;
         if first_boot {
@@ -244,6 +288,12 @@ impl Db {
                 [],
             )?;
         }
+        // Seed the monotonic sound revision counters from existing rows
+        // so deleting and re-uploading a cue never reuses an old version.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO sound_revisions (user_id, kind, version)
+             SELECT user_id, kind, version FROM sounds;",
+        )?;
         // 6d migration: channels.mode (0 = speech, 1 = music). CREATE
         // IF NOT EXISTS won't touch an existing table, so ALTER is the
         // path — guarded by a pragma_table_info check so re-running is
@@ -351,8 +401,8 @@ impl Db {
     /// costs a password prompt at worst.
     pub fn purge_stale_sessions(&self) -> Result<(), Error> {
         let n = self.conn.execute(
-            "DELETE FROM sessions WHERE created_at < datetime('now', '-30 days')",
-            [],
+            "DELETE FROM sessions WHERE created_at < datetime('now', ?1)",
+            rusqlite::params![format!("-{SESSION_TTL_DAYS} days")],
         )?;
         if n > 0 {
             info!("purged {n} stale session tokens");
@@ -377,6 +427,9 @@ impl Db {
         password: &str,
         role: UserRole,
     ) -> Result<(), Error> {
+        let username = username.trim();
+        validate_username(username)?;
+        validate_password(password)?;
         let hash = hash_password(password)?;
         self.conn.execute(
             "INSERT INTO users (username, password_hash, is_admin, role) \
@@ -499,8 +552,9 @@ impl Db {
             .conn
             .query_row(
                 "SELECT u.id, u.username, u.role, u.avatar_version FROM sessions s
-             JOIN users u ON u.id = s.user_id WHERE s.token = ?1",
-                rusqlite::params![token],
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND s.created_at >= datetime('now', ?2)",
+                rusqlite::params![token, format!("-{SESSION_TTL_DAYS} days")],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()?;
@@ -512,6 +566,24 @@ impl Db {
                 avatar_version: avatar_version as u64,
             })),
             None => Ok(None),
+        }
+    }
+
+    /// Check a password against an account id. Profile changes use this
+    /// instead of looking the account up by username: a rename from one
+    /// device must not make the current password fail on another.
+    pub fn verify_password_for_user(&self, user_id: u32, password: &str) -> Result<bool, Error> {
+        let hash: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                rusqlite::params![user_id as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match hash {
+            Some(hash) => verify_password(password, &hash),
+            None => Ok(false),
         }
     }
 
@@ -527,7 +599,7 @@ impl Db {
                 role: UserRole::from_i64(row.get(2)?),
             })
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn get_user(&self, user_id: u32) -> Result<Option<ManagedUserRow>, Error> {
@@ -607,12 +679,15 @@ impl Db {
             return Err(Error::Internal("user not found".into()));
         }
         if let Some(name) = username {
+            let name = name.trim();
+            validate_username(name)?;
             tx.execute(
                 "UPDATE users SET username = ?1 WHERE id = ?2",
                 rusqlite::params![name, user_id as i64],
             )?;
         }
         if let Some(password) = password {
+            validate_password(password)?;
             let hash = hash_password(password)?;
             tx.execute(
                 "UPDATE users SET password_hash = ?1 WHERE id = ?2",
@@ -679,7 +754,7 @@ impl Db {
                 row.get::<_, i64>(3)? != 0,
             ))
         })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn insert_message(
@@ -712,7 +787,7 @@ impl Db {
             "SELECT m.id, m.channel_id, m.user_id, u.username, m.text, m.timestamp_ms, m.pinned,
                     m.attachment_id, COALESCE(f.name, ''), COALESCE(f.size, 0),
                     COALESCE(f.mime, '')
-             FROM messages m JOIN users u ON u.id = m.user_id
+             FROM messages m LEFT JOIN users u ON u.id = m.user_id
              JOIN channels c ON c.id = m.channel_id
              LEFT JOIN files f ON f.id = m.attachment_id
              WHERE m.channel_id = ?1 AND (?2 = 0 OR m.id < ?2)
@@ -726,7 +801,7 @@ impl Db {
                     id: row.get::<_, i64>(0)? as u64,
                     channel_id: row.get::<_, i64>(1)? as u64,
                     user_id: row.get::<_, i32>(2)? as u32,
-                    username: row.get(3)?,
+                    username: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
                     text: row.get(4)?,
                     timestamp_ms: row.get::<_, i64>(5)? as u64,
                     pinned: row.get::<_, i64>(6)? != 0,
@@ -737,7 +812,7 @@ impl Db {
                 })
             },
         )?;
-        let mut out: Vec<_> = rows.filter_map(|r| r.ok()).collect();
+        let mut out: Vec<_> = rows.collect::<Result<Vec<_>, _>>()?;
         out.reverse(); // oldest first
         Ok(out)
     }
@@ -762,7 +837,7 @@ impl Db {
                 "SELECT m.id, m.channel_id, m.user_id, u.username, m.text, m.timestamp_ms, m.pinned,
                         m.attachment_id, COALESCE(f.name, ''), COALESCE(f.size, 0),
                         COALESCE(f.mime, '')
-                 FROM messages m JOIN users u ON u.id = m.user_id
+                 FROM messages m LEFT JOIN users u ON u.id = m.user_id
                  LEFT JOIN files f ON f.id = m.attachment_id
                  WHERE m.id = ?1",
                 rusqlite::params![message_id as i64],
@@ -771,7 +846,7 @@ impl Db {
                         id: row.get::<_, i64>(0)? as u64,
                         channel_id: row.get::<_, i64>(1)? as u64,
                         user_id: row.get::<_, i32>(2)? as u32,
-                        username: row.get(3)?,
+                        username: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
                         text: row.get(4)?,
                         timestamp_ms: row.get::<_, i64>(5)? as u64,
                         pinned: row.get::<_, i64>(6)? != 0,
@@ -813,7 +888,7 @@ impl Db {
                  WHERE id NOT IN (SELECT attachment_id FROM messages WHERE attachment_id <> 0)",
             )?;
             let rows = stmt.query_map([], |row| Ok(row.get::<_, i64>(0)? as u64))?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<Result<Vec<_>, _>>()?
         };
         for id in &ids {
             tx.execute(
@@ -898,7 +973,8 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params![user_id as i64], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
         })?;
-        for row in rows.filter_map(|r| r.ok()) {
+        for row in rows {
+            let row = row?;
             if let Some(slot) = out.get_mut(row.0 as usize - 1) {
                 *slot = row.1 as u64;
             }
@@ -908,7 +984,9 @@ impl Db {
 
     /// Replace (Some) or remove (None) one personal sound. Removing the
     /// row makes the advertised revision 0, which every client already
-    /// reads as "no custom sound".
+    /// reads as "no custom sound". The internal revision counter stays
+    /// monotonic across a removal, so a later re-upload gets a new
+    /// version instead of reusing one an offline client may have cached.
     pub fn set_sound(
         &self,
         user_id: u32,
@@ -923,20 +1001,27 @@ impl Db {
             )?;
             return Ok(0);
         };
-        self.conn.execute(
-            "INSERT INTO sounds (user_id, kind, version, mime, bytes)
-             VALUES (?1, ?2, 1, ?3, ?4)
-             ON CONFLICT(user_id, kind) DO UPDATE SET
-               version = version + 1,
-               mime = excluded.mime,
-               bytes = excluded.bytes",
-            rusqlite::params![user_id as i64, kind as i64, mime, bytes],
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO sound_revisions (user_id, kind, version) VALUES (?1, ?2, 1)
+             ON CONFLICT(user_id, kind) DO UPDATE SET version = version + 1",
+            rusqlite::params![user_id as i64, kind as i64],
         )?;
-        let version: i64 = self.conn.query_row(
-            "SELECT version FROM sounds WHERE user_id = ?1 AND kind = ?2",
+        let version: i64 = tx.query_row(
+            "SELECT version FROM sound_revisions WHERE user_id = ?1 AND kind = ?2",
             rusqlite::params![user_id as i64, kind as i64],
             |row| row.get(0),
         )?;
+        tx.execute(
+            "INSERT INTO sounds (user_id, kind, version, mime, bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id, kind) DO UPDATE SET
+               version = excluded.version,
+               mime = excluded.mime,
+               bytes = excluded.bytes",
+            rusqlite::params![user_id as i64, kind as i64, version, mime, bytes],
+        )?;
+        tx.commit()?;
         Ok(version as u64)
     }
 
@@ -984,6 +1069,13 @@ impl Db {
             }
             DbCmd::VerifyToken { token, reply } => {
                 let _ = reply.send(self.verify_session_token(&token));
+            }
+            DbCmd::VerifyPasswordForUser {
+                user_id,
+                password,
+                reply,
+            } => {
+                let _ = reply.send(self.verify_password_for_user(user_id, &password));
             }
             DbCmd::CreateSession { user_id, reply } => {
                 let _ = reply.send(self.create_session(user_id));
@@ -1161,6 +1253,11 @@ pub enum DbCmd {
         token: String,
         reply: oneshot::Sender<Result<Option<UserInfo>, Error>>,
     },
+    VerifyPasswordForUser {
+        user_id: u32,
+        password: String,
+        reply: oneshot::Sender<Result<bool, Error>>,
+    },
     CreateSession {
         user_id: u32,
         reply: oneshot::Sender<Result<String, Error>>,
@@ -1291,14 +1388,17 @@ fn gone() -> Error {
 /// Cloneable handle to the db actor thread.
 #[derive(Clone)]
 pub struct DbHandle {
-    tx: mpsc::UnboundedSender<DbCmd>,
+    tx: mpsc::Sender<DbCmd>,
 }
 
 impl DbHandle {
     /// Start the actor on its own OS thread; the Connection moves in.
     /// The thread exits when the last handle drops.
     pub fn spawn(db: Db) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<DbCmd>();
+        // Bounded: Argon2 verifies are deliberately slow, so an unbounded
+        // queue could grow without limit under a login flood. Callers wait
+        // for capacity instead of allocating memory for every request.
+        let (tx, mut rx) = mpsc::channel::<DbCmd>(1024);
         std::thread::Builder::new()
             .name("parley-db".to_string())
             .spawn(move || {
@@ -1323,6 +1423,7 @@ impl DbHandle {
                 password: password.to_string(),
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1334,6 +1435,24 @@ impl DbHandle {
                 token: token.to_string(),
                 reply,
             })
+            .await
+            .map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())?
+    }
+
+    pub async fn verify_password_for_user(
+        &self,
+        user_id: u32,
+        password: &str,
+    ) -> Result<bool, Error> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(DbCmd::VerifyPasswordForUser {
+                user_id,
+                password: password.to_string(),
+                reply,
+            })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1342,6 +1461,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::CreateSession { user_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1350,6 +1470,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ListChannels { reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1358,6 +1479,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ChannelExists { channel_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1376,6 +1498,7 @@ impl DbHandle {
                 text: text.to_string(),
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1394,6 +1517,7 @@ impl DbHandle {
                 before_message_id,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1402,6 +1526,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::ListUsers { reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1410,6 +1535,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::GetUser { user_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1418,6 +1544,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::Avatar { user_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1436,6 +1563,7 @@ impl DbHandle {
                 mime: mime.to_string(),
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1454,6 +1582,7 @@ impl DbHandle {
                 role,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1474,6 +1603,7 @@ impl DbHandle {
                 role,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1482,6 +1612,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::DeleteUser { user_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1500,6 +1631,7 @@ impl DbHandle {
                 ephemeral,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1520,6 +1652,7 @@ impl DbHandle {
                 ephemeral,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1536,6 +1669,7 @@ impl DbHandle {
                 pinned,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1544,6 +1678,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::PurgeExpiredMessages { reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1552,6 +1687,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::PurgeStaleSessions { reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1560,6 +1696,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::OrphanFiles { reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1568,6 +1705,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::DeleteMessage { message_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1593,6 +1731,7 @@ impl DbHandle {
                 size,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1601,6 +1740,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::File { file_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1609,6 +1749,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::SoundVersions { user_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1629,6 +1770,7 @@ impl DbHandle {
                 mime: mime.to_string(),
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1641,6 +1783,7 @@ impl DbHandle {
                 kind,
                 reply,
             })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1649,6 +1792,7 @@ impl DbHandle {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(DbCmd::DeleteChannel { channel_id, reply })
+            .await
             .map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
     }
@@ -1749,6 +1893,96 @@ mod tests {
         let channels = db.list_channels().unwrap();
         assert!(channels.iter().find(|c| c.0 == temp).unwrap().3);
         assert!(!channels.iter().find(|c| c.0 == keep_alive).unwrap().3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_user_messages_stay_readable_and_pinnable() {
+        let dir = std::env::temp_dir().join(format!("parley-db-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("parley.db")).unwrap();
+        db.create_user_with_role("alice", "password", UserRole::User)
+            .unwrap();
+        let channel = db.create_channel("chat", false, false).unwrap();
+        let (id, ..) = db.insert_message(channel, 1, "kept forever").unwrap();
+        db.delete_user(1).unwrap();
+
+        let history = db.fetch_history(channel, 10, 0).unwrap();
+        assert_eq!(history.len(), 1, "chat rows survive account deletion");
+        assert_eq!(history[0].id, id);
+        assert_eq!(history[0].username, "");
+        let pinned = db
+            .set_message_pinned(id, true)
+            .unwrap()
+            .expect("pin update returns the row");
+        assert!(pinned.pinned);
+        assert_eq!(pinned.username, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_revision_is_monotonic_across_removal() {
+        let dir = std::env::temp_dir().join(format!("parley-db-sound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("parley.db")).unwrap();
+        db.create_user_with_role("alice", "password", UserRole::User)
+            .unwrap();
+        assert_eq!(db.set_sound(1, 1, Some(b"one"), "audio/mpeg").unwrap(), 1);
+        assert_eq!(db.set_sound(1, 1, Some(b"two"), "audio/mpeg").unwrap(), 2);
+        assert_eq!(db.set_sound(1, 1, None, "").unwrap(), 0);
+        assert_eq!(db.sound_versions(1).unwrap().0, 0);
+        assert!(db.sound(1, 1).unwrap().is_none());
+        // Re-upload after a removal must not reuse version 1 or 2: an
+        // offline client may still hold that cached copy.
+        assert_eq!(db.set_sound(1, 1, Some(b"three"), "audio/mpeg").unwrap(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_tokens_are_rejected_before_purge() {
+        let dir = std::env::temp_dir().join(format!("parley-db-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("parley.db")).unwrap();
+        db.create_user_with_role("alice", "password", UserRole::User)
+            .unwrap();
+        let token = db.create_session(1).unwrap();
+        assert!(db.verify_session_token(&token).unwrap().is_some());
+        db.conn
+            .execute(
+                "UPDATE sessions SET created_at = datetime('now', '-31 days')",
+                [],
+            )
+            .unwrap();
+        assert!(db.verify_session_token(&token).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_input_validation_and_password_lookup() {
+        let dir = std::env::temp_dir().join(format!("parley-db-valid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("parley.db")).unwrap();
+        assert!(db.create_user("", "password", false).is_err());
+        assert!(db.create_user(&"a".repeat(33), "password", false).is_err());
+        assert!(db.create_user("alice", "", false).is_err());
+        assert!(db.create_user("alice", &"p".repeat(257), false).is_err());
+        db.create_user("alice", "secret", false).unwrap();
+        assert!(db.verify_password_for_user(1, "secret").unwrap());
+        assert!(!db.verify_password_for_user(1, "wrong").unwrap());
+        assert!(!db.verify_password_for_user(99, "secret").unwrap());
+        assert!(db.update_user(1, None, Some(""), None).is_err());
+        assert!(
+            db.update_user(1, None, Some(&"p".repeat(257)), None)
+                .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

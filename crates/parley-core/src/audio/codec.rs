@@ -91,7 +91,7 @@ impl OpusEncoder {
     /// make the encoder spend more bits on FEC redundancy.
     /// Only meaningful when in-band FEC is enabled (speech profile).
     pub fn set_loss_hint(&mut self, perc: u8) {
-        let _ = self.encoder.set_packet_loss_perc(perc);
+        let _ = self.encoder.set_packet_loss_perc(perc.min(100));
     }
 
     /// 4d: runtime bitrate change. Cheap — libopus reconfigures in place.
@@ -134,15 +134,29 @@ impl OpusDecoder {
     /// samples. libopus's decode length is PER CHANNEL — stereo
     /// produces n*2 samples (guarded by the stereo roundtrip test).
     pub fn decode(&mut self, packet: &[u8]) -> Result<&[i16], Error> {
-        let pkt = Packet::try_from(packet).map_err(|e| Error::Codec(e.to_string()))?;
-        let n = self
-            .decoder
-            .decode(
-                Some(pkt),
-                MutSignals::try_from(&mut self.pcm[..]).map_err(|e| Error::Codec(e.to_string()))?,
-                false,
-            )
+        // An empty packet means packet loss concealment to libopus. Passing
+        // a zero-length Packet instead makes audiopus reject the call, so
+        // every PLC path must take the None branch. audiopus derives the
+        // PLC frame length from the output slice, so hand it exactly one
+        // 20 ms frame; the full decode buffer would ask libopus for a
+        // 120 ms concealment frame (six playback slots for one lost one).
+        let max_samples = if packet.is_empty() {
+            SAMPLES_PER_FRAME * self.channels
+        } else {
+            self.pcm.len()
+        };
+        let signal_slice = MutSignals::try_from(&mut self.pcm[..max_samples])
             .map_err(|e| Error::Codec(e.to_string()))?;
+        let n = if packet.is_empty() {
+            self.decoder
+                .decode(None, signal_slice, false)
+                .map_err(|e| Error::Codec(e.to_string()))?
+        } else {
+            let pkt = Packet::try_from(packet).map_err(|e| Error::Codec(e.to_string()))?;
+            self.decoder
+                .decode(Some(pkt), signal_slice, false)
+                .map_err(|e| Error::Codec(e.to_string()))?
+        };
         Ok(&self.pcm[..n * self.channels])
     }
 
@@ -214,6 +228,17 @@ mod tests {
         assert_eq!(decoded.len(), original.len());
         let corr = best_correlation(&original, &decoded);
         assert!(corr > 0.98, "correlation too low: {corr:.3}");
+    }
+
+    #[test]
+    fn plc_produces_one_20ms_frame() {
+        for mut dec in [
+            OpusDecoder::new().unwrap(),
+            OpusDecoder::new_stereo().unwrap(),
+        ] {
+            let samples = dec.decode(&[]).unwrap();
+            assert_eq!(samples.len(), SAMPLES_PER_FRAME * dec.channels);
+        }
     }
 
     #[test]

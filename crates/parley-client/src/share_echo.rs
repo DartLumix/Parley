@@ -32,7 +32,7 @@
 //! channel + drop-on-full discipline.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{LazyLock, Mutex};
 
@@ -40,6 +40,12 @@ use std::sync::{LazyLock, Mutex};
 /// callback checks this before copying anything — the hot path when
 /// nobody is sharing is a single atomic load.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Identifies the filter thread that currently owns the shared reference
+/// ring. A quick stop/restart can leave the old filter thread alive for
+/// a moment; only the newest generation may arm or disarm the global
+/// state (an older thread must not clear the new share's reference).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Mono far-end reference: what the output callback has just played.
 /// Newest last. Only filled while ACTIVE.
@@ -113,6 +119,7 @@ pub fn push_render(mono: &[f32]) {
 /// reference has to be fresh from the first captured sample, and a
 /// capture that starts before any playback simply passes through.
 pub fn spawn_filter(raw: Receiver<Vec<f32>>, out: SyncSender<Vec<f32>>) {
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     std::thread::spawn(move || {
         // Own the reference only for this share; the render hook is a
         // no-op again the moment the flag drops.
@@ -125,6 +132,9 @@ pub fn spawn_filter(raw: Receiver<Vec<f32>>, out: SyncSender<Vec<f32>>) {
 
         let mut guard = Guard::new();
         while let Ok(chunk) = raw.recv() {
+            if GENERATION.load(Ordering::Acquire) != generation {
+                break; // superseded by a newer share's filter
+            }
             let pending: Vec<f32> = {
                 let mut buf = REF.lock().unwrap();
                 if buf.is_empty() {
@@ -147,9 +157,11 @@ pub fn spawn_filter(raw: Receiver<Vec<f32>>, out: SyncSender<Vec<f32>>) {
             }
         }
 
-        ACTIVE.store(false, Ordering::Relaxed);
-        REF.lock().unwrap().clear();
-        println!("share-audio: echo guard off");
+        if GENERATION.load(Ordering::Acquire) == generation {
+            ACTIVE.store(false, Ordering::Relaxed);
+            REF.lock().unwrap().clear();
+            println!("share-audio: echo guard off");
+        }
     });
 }
 
@@ -238,20 +250,14 @@ impl Guard {
         let k = self.k;
         for i in 0..frames {
             let (l, r) = (chunk[2 * i], chunk[2 * i + 1]);
-            let filtered = k.and_then(|k| {
-                let r_abs = (self.cap_total + i as u64) as i64 + k;
-                self.taps_in_ring(r_abs).then(|| self.cancel(r_abs, l, r))
-            });
-            match filtered {
-                Some((l, r)) => {
-                    out.push(l);
-                    out.push(r);
-                }
-                None => {
-                    out.push(l);
-                    out.push(r);
-                }
-            }
+            let (l, r) = k
+                .and_then(|k| {
+                    let r_abs = (self.cap_total + i as u64) as i64 + k;
+                    self.taps_in_ring(r_abs).then(|| self.cancel(r_abs, l, r))
+                })
+                .unwrap_or((l, r));
+            out.push(l);
+            out.push(r);
         }
         self.cap_total = cap_end;
         out

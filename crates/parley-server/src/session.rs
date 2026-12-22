@@ -381,7 +381,7 @@ impl SessionRegistry {
         let Some(sessions) = state.by_user.get(&user_id) else {
             return Vec::new();
         };
-        sessions
+        let mut out: Vec<parley_proto::DeviceSession> = sessions
             .iter()
             .filter(|session| **session != keep_session)
             .filter_map(|session| state.clients.get(session))
@@ -390,7 +390,11 @@ impl SessionRegistry {
                 kind: handle.device,
                 name: handle.device_name.clone(),
             })
-            .collect()
+            .collect();
+        // HashSet iteration order is random; the login prompt must show a
+        // stable device list on every reconnect.
+        out.sort_by_key(|session| session.session_id);
+        out
     }
 
     /// Device kinds for a user, used by the presence row.
@@ -407,6 +411,7 @@ impl SessionRegistry {
                 kinds.push(handle.device);
             }
         }
+        kinds.sort_unstable();
         kinds
     }
 
@@ -414,7 +419,7 @@ impl SessionRegistry {
     /// changes.
     pub fn media_ids_for_user(&self, user_id: u32) -> Vec<u32> {
         let state = self.state.lock().unwrap();
-        state
+        let mut out: Vec<u32> = state
             .by_user
             .get(&user_id)
             .map(|sessions| {
@@ -424,7 +429,9 @@ impl SessionRegistry {
                     .map(|handle| handle.media_id)
                     .collect()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        out.sort_unstable();
+        out
     }
 
     /// One personal sound was replaced or removed: keep every live entry

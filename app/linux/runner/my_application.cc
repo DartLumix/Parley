@@ -2,6 +2,10 @@
 
 #include <flutter_linux/flutter_linux.h>
 
+#ifdef PARLEY_HAVE_APPINDICATOR
+#include <libayatana-appindicator/app-indicator.h>
+#endif
+
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
@@ -31,6 +35,22 @@ static gboolean window_is_fullscreen = FALSE;
 // with Parley's icon and name and keeps it in the notification centre. A
 // click comes back as the "app.present" action below and raises the window.
 static FlMethodChannel* notifications_channel = nullptr;
+
+// Opt-in tray dashboard ("parley/tray", Dart side app/lib/src/tray.dart).
+// The Dart side pushes the whole dashboard state (audio flags, sharing,
+// channels, online users); the menu is rebuilt from it and every click
+// comes back as an "action" method call. Ayatana AppIndicator is used
+// when the build found it (StatusNotifierItem works on KDE, GNOME with
+// the extension and Hyprland/waybar); otherwise the runner falls back to
+// the legacy GtkStatusIcon tray.
+static FlMethodChannel* tray_channel = nullptr;
+static GtkWindow* tray_window = nullptr;
+static FlValue* tray_state = nullptr;
+#ifdef PARLEY_HAVE_APPINDICATOR
+static AppIndicator* tray_indicator = nullptr;
+#else
+static GtkStatusIcon* tray_status_icon = nullptr;
+#endif
 
 static void present_action_cb(GSimpleAction* action, GVariant* parameter,
                               gpointer user_data) {
@@ -239,6 +259,389 @@ static void window_method_call_cb(FlMethodChannel* channel,
   fl_method_call_respond(method_call, response, nullptr);
 }
 
+
+// --- Tray quick-control dashboard ---
+
+struct TrayAction {
+  gchar* action;
+  gchar* id;
+};
+
+static void tray_action_free(gpointer data) {
+  TrayAction* action = static_cast<TrayAction*>(data);
+  if (action == nullptr) return;
+  g_free(action->action);
+  g_free(action->id);
+  g_free(action);
+}
+
+static FlValue* tray_lookup(FlValue* map, const gchar* key) {
+  if (map == nullptr || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) {
+    return nullptr;
+  }
+  return fl_value_lookup_string(map, key);
+}
+
+static gboolean tray_bool(FlValue* map, const gchar* key, gboolean fallback) {
+  FlValue* value = tray_lookup(map, key);
+  if (value == nullptr || fl_value_get_type(value) != FL_VALUE_TYPE_BOOL) {
+    return fallback;
+  }
+  return fl_value_get_bool(value);
+}
+
+static const gchar* tray_string(FlValue* map, const gchar* key,
+                                const gchar* fallback) {
+  FlValue* value = tray_lookup(map, key);
+  if (value == nullptr || fl_value_get_type(value) != FL_VALUE_TYPE_STRING) {
+    return fallback;
+  }
+  return fl_value_get_string(value);
+}
+
+static gint64 tray_int(FlValue* map, const gchar* key, gint64 fallback) {
+  FlValue* value = tray_lookup(map, key);
+  if (value == nullptr || fl_value_get_type(value) != FL_VALUE_TYPE_INT) {
+    return fallback;
+  }
+  return fl_value_get_int(value);
+}
+
+static void tray_menu_item_activate_cb(GtkMenuItem* item, gpointer user_data) {
+  (void)user_data;
+  TrayAction* data = static_cast<TrayAction*>(
+      g_object_get_data(G_OBJECT(item), "parley-tray-action"));
+  if (data == nullptr) return;
+  if (g_strcmp0(data->action, "open") == 0) {
+    if (tray_window != nullptr) gtk_window_present(tray_window);
+    return;
+  }
+  if (g_strcmp0(data->action, "shareScreen") == 0 ||
+      g_strcmp0(data->action, "manageStream") == 0) {
+    // These open a dialog in the main window: bring it forward first.
+    // Share camera starts directly and leaves the window alone.
+    if (tray_window != nullptr) gtk_window_present(tray_window);
+  }
+  if (tray_channel == nullptr) return;
+  g_autoptr(FlValue) args = fl_value_new_map();
+  fl_value_set_string_take(args, "action", fl_value_new_string(data->action));
+  if (data->id != nullptr && data->id[0] != '\0') {
+    fl_value_set_string_take(args, "id", fl_value_new_string(data->id));
+  }
+  fl_method_channel_invoke_method(tray_channel, "action", args, nullptr,
+                                  nullptr, nullptr);
+}
+
+static void tray_add_item(GtkWidget* menu, const gchar* label,
+                          const gchar* action, const gchar* id,
+                          gboolean sensitive, gboolean check,
+                          gboolean checked) {
+  GtkWidget* item = check
+                        ? gtk_check_menu_item_new_with_label(label)
+                        : gtk_menu_item_new_with_label(label);
+  if (check) {
+    gtk_check_menu_item_set_draw_as_radio(GTK_CHECK_MENU_ITEM(item), FALSE);
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), checked);
+  }
+  gtk_widget_set_sensitive(item, sensitive);
+  if (action != nullptr && action[0] != '\0') {
+    TrayAction* data = g_new0(TrayAction, 1);
+    data->action = g_strdup(action);
+    data->id = g_strdup(id != nullptr ? id : "");
+    g_object_set_data_full(G_OBJECT(item), "parley-tray-action", data,
+                           tray_action_free);
+    g_signal_connect(item, "activate",
+                     G_CALLBACK(tray_menu_item_activate_cb), nullptr);
+  }
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+}
+
+static void tray_add_separator(GtkWidget* menu) {
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu),
+                        gtk_separator_menu_item_new());
+}
+
+static GtkWidget* tray_add_submenu(GtkWidget* menu, const gchar* label) {
+  GtkWidget* item = gtk_menu_item_new_with_label(label);
+  GtkWidget* submenu = gtk_menu_new();
+  gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), submenu);
+  gtk_menu_shell_append(GTK_MENU_SHELL(menu), item);
+  return submenu;
+}
+
+static GtkWidget* tray_build_menu() {
+  GtkWidget* menu = gtk_menu_new();
+  FlValue* state = tray_state;
+  const gboolean connected = tray_bool(state, "connected", FALSE);
+  const gboolean in_channel = tray_bool(state, "inChannel", FALSE);
+  const gboolean in_voice = connected && in_channel;
+  const gboolean deafened = tray_bool(state, "deafened", FALSE);
+  const gboolean mic_muted = tray_bool(state, "micMuted", FALSE);
+  const gboolean afk = tray_bool(state, "afk", FALSE);
+  const gboolean sharing = tray_bool(state, "sharing", FALSE);
+  const gboolean can_screen = tray_bool(state, "canShareScreen", FALSE);
+  const gboolean can_camera = tray_bool(state, "canShareCamera", FALSE);
+  const gchar* status = tray_string(state, "status", "Parley");
+
+  tray_add_item(menu, status, nullptr, nullptr, FALSE, FALSE, FALSE);
+  tray_add_separator(menu);
+
+  GtkWidget* audio = tray_add_submenu(menu, "Audio");
+  tray_add_item(audio, "Mute microphone", "toggleMute", nullptr,
+                in_voice && !deafened && !afk, TRUE, mic_muted);
+  tray_add_item(audio, "Deafen (mic and sound)", "toggleDeafen", nullptr,
+                in_voice, TRUE, deafened);
+  tray_add_item(audio, "AFK (away)", "toggleAfk", nullptr,
+                in_voice && !deafened, TRUE, afk);
+
+  GtkWidget* sharing_menu = tray_add_submenu(menu, "Sharing");
+  tray_add_item(sharing_menu, "Share screen...", "shareScreen", nullptr,
+                in_voice && can_screen && !sharing, FALSE, FALSE);
+  tray_add_item(sharing_menu, "Share camera", "shareCamera", nullptr,
+                in_voice && can_camera && !sharing, FALSE, FALSE);
+  tray_add_separator(sharing_menu);
+  tray_add_item(sharing_menu, "Manage stream...", "manageStream", nullptr,
+                sharing, FALSE, FALSE);
+  tray_add_item(sharing_menu, "Stop sharing", "stopShare", nullptr, sharing,
+                FALSE, FALSE);
+
+  // The currently joined channel id, so every user's Join item can be a
+  // no-op when they are already in our channel.
+  g_autofree gchar* current_channel_id = g_strdup("");
+  FlValue* channels = tray_lookup(state, "channels");
+  const guint channel_count =
+      channels != nullptr && fl_value_get_type(channels) == FL_VALUE_TYPE_LIST
+          ? fl_value_get_length(channels)
+          : 0;
+  for (guint i = 0; i < channel_count; i++) {
+    FlValue* c = fl_value_get_list_value(channels, i);
+    if (tray_bool(c, "current", FALSE)) {
+      g_free(current_channel_id);
+      current_channel_id = g_strdup(tray_string(c, "id", ""));
+    }
+  }
+
+  GtkWidget* channels_menu = tray_add_submenu(menu, "Channels");
+  if (channel_count == 0) {
+    tray_add_item(channels_menu, connected ? "No channels" : "Not connected",
+                  nullptr, nullptr, FALSE, FALSE, FALSE);
+  } else {
+    for (guint i = 0; i < channel_count; i++) {
+      FlValue* c = fl_value_get_list_value(channels, i);
+      const gchar* cid = tray_string(c, "id", "");
+      const gchar* name = tray_string(c, "name", "channel");
+      const gboolean current = tray_bool(c, "current", FALSE);
+      tray_add_item(channels_menu, name, "joinChannel", cid,
+                    connected && !current, TRUE, current);
+    }
+  }
+  if (in_channel) {
+    tray_add_separator(channels_menu);
+    tray_add_item(channels_menu, "Leave channel", "leaveChannel", nullptr,
+                  connected, FALSE, FALSE);
+  }
+
+  GtkWidget* online_menu = tray_add_submenu(menu, "Online");
+  FlValue* online = tray_lookup(state, "online");
+  const guint online_count =
+      online != nullptr && fl_value_get_type(online) == FL_VALUE_TYPE_LIST
+          ? fl_value_get_length(online)
+          : 0;
+  if (online_count == 0) {
+    tray_add_item(online_menu, connected ? "Nobody online" : "Not connected",
+                  nullptr, nullptr, FALSE, FALSE, FALSE);
+  } else {
+    for (guint i = 0; i < online_count; i++) {
+      FlValue* u = fl_value_get_list_value(online, i);
+      const gchar* name = tray_string(u, "name", "user");
+      const gboolean self = tray_bool(u, "self", FALSE);
+      const gboolean muted = tray_bool(u, "muted", FALSE);
+      const gchar* channel_name = tray_string(u, "channelName", "");
+      const gchar* user_status = tray_string(u, "status", "");
+      const gchar* user_channel_id = tray_string(u, "channelId", "");
+      g_autofree gchar* label = g_strdup_printf(
+          "%s%s — %s%s%s", name, self ? " (you)" : "",
+          channel_name[0] != '\0' ? channel_name : "Online",
+          muted ? ", muted" : "", user_status[0] != '\0' ? ", away" : "");
+      GtkWidget* user_item = gtk_menu_item_new_with_label(label);
+      GtkWidget* submenu = gtk_menu_new();
+      gtk_menu_item_set_submenu(GTK_MENU_ITEM(user_item), submenu);
+      gtk_menu_shell_append(GTK_MENU_SHELL(online_menu), user_item);
+      if (channel_name[0] != '\0') {
+        g_autofree gchar* where = g_strdup_printf("In %s", channel_name);
+        tray_add_item(submenu, where, nullptr, nullptr, FALSE, FALSE, FALSE);
+      } else {
+        tray_add_item(submenu, "Not in a voice channel", nullptr, nullptr,
+                      FALSE, FALSE, FALSE);
+      }
+      if (muted) {
+        tray_add_item(submenu, "Microphone muted", nullptr, nullptr, FALSE,
+                      FALSE, FALSE);
+      }
+      if (user_status[0] != '\0') {
+        g_autofree gchar* away = g_strdup_printf("Away: %s", user_status);
+        tray_add_item(submenu, away, nullptr, nullptr, FALSE, FALSE, FALSE);
+      }
+      tray_add_separator(submenu);
+      g_autofree gchar* poke_label = g_strdup_printf("Poke %s", name);
+      g_autofree gchar* id = g_strdup_printf("%d",
+                                             (gint)tray_int(u, "id", 0));
+      tray_add_item(submenu, poke_label, "poke", id, connected && !self, FALSE,
+                    FALSE);
+      if (!self && user_channel_id[0] != '\0' &&
+          g_strcmp0(user_channel_id, current_channel_id) != 0) {
+        g_autofree gchar* join_label = g_strdup_printf(
+            "Join %s", channel_name[0] != '\0' ? channel_name : "channel");
+        tray_add_item(submenu, join_label, "joinChannel", user_channel_id,
+                      connected, FALSE, FALSE);
+      }
+    }
+  }
+
+  tray_add_separator(menu);
+  tray_add_item(menu, "Open Parley", "open", nullptr, TRUE, FALSE, FALSE);
+  gtk_widget_show_all(menu);
+  return menu;
+}
+
+static const gchar* tray_icon_name() {
+  GtkIconTheme* theme = gtk_icon_theme_get_default();
+  if (theme != nullptr) {
+    if (gtk_icon_theme_has_icon(theme, "parley")) return "parley";
+    if (gtk_icon_theme_has_icon(theme, "audio-input-microphone")) {
+      return "audio-input-microphone";
+    }
+  }
+  return "applications-internet";
+}
+
+#ifndef PARLEY_HAVE_APPINDICATOR
+static void tray_fallback_menu_deactivate_cb(GtkMenuShell* menu,
+                                             gpointer user_data) {
+  (void)user_data;
+  gtk_widget_destroy(GTK_WIDGET(menu));
+  g_object_unref(menu);
+}
+
+static void tray_fallback_show_menu(guint button, guint32 activate_time) {
+  GtkWidget* menu = tray_build_menu();
+  g_object_ref_sink(menu);
+  g_signal_connect(menu, "deactivate",
+                   G_CALLBACK(tray_fallback_menu_deactivate_cb), nullptr);
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  gtk_menu_popup(GTK_MENU(menu), nullptr, nullptr, nullptr, nullptr, button,
+                 activate_time);
+G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+static void tray_fallback_popup_cb(GtkStatusIcon* icon, guint button,
+                                   guint activate_time, gpointer user_data) {
+  (void)icon;
+  (void)user_data;
+  tray_fallback_show_menu(button, activate_time);
+}
+
+static void tray_fallback_activate_cb(GtkStatusIcon* icon, gpointer user_data) {
+  (void)icon;
+  (void)user_data;
+  tray_fallback_show_menu(0, gtk_get_current_event_time());
+}
+
+static void tray_fallback_ensure_icon() {
+  if (tray_status_icon != nullptr) return;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  tray_status_icon = gtk_status_icon_new_from_icon_name(tray_icon_name());
+  gtk_status_icon_set_title(tray_status_icon, "Parley");
+  g_signal_connect(tray_status_icon, "popup-menu",
+                   G_CALLBACK(tray_fallback_popup_cb), nullptr);
+  g_signal_connect(tray_status_icon, "activate",
+                   G_CALLBACK(tray_fallback_activate_cb), nullptr);
+G_GNUC_END_IGNORE_DEPRECATIONS
+}
+#endif
+
+#ifdef PARLEY_HAVE_APPINDICATOR
+static void tray_indicator_activate_cb(AppIndicator* indicator, gint x, gint y,
+                                       gpointer user_data) {
+  (void)indicator;
+  (void)x;
+  (void)y;
+  (void)user_data;
+  // Primary click opens the app; the dashboard menu stays on the tray
+  // host's menu gesture (right click, or left click where the host uses
+  // ItemIsMenu).
+  if (tray_window != nullptr) gtk_window_present(tray_window);
+}
+#endif
+
+static void tray_refresh_icon(const gchar* status) {
+  g_autofree gchar* tooltip = g_strdup_printf("Parley — %s", status);
+#ifdef PARLEY_HAVE_APPINDICATOR
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  if (tray_indicator == nullptr) {
+    tray_indicator =
+        app_indicator_new("parley", tray_icon_name(),
+                          APP_INDICATOR_CATEGORY_COMMUNICATIONS);
+    app_indicator_set_title(tray_indicator, "Parley");
+    g_signal_connect(tray_indicator, "activate",
+                     G_CALLBACK(tray_indicator_activate_cb), nullptr);
+  }
+  app_indicator_set_icon_full(tray_indicator, tray_icon_name(), "Parley");
+  app_indicator_set_status(tray_indicator, APP_INDICATOR_STATUS_ACTIVE);
+  app_indicator_set_menu(tray_indicator, GTK_MENU(tray_build_menu()));
+G_GNUC_END_IGNORE_DEPRECATIONS
+#else
+  tray_fallback_ensure_icon();
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+  gtk_status_icon_set_tooltip_text(tray_status_icon, tooltip);
+  gtk_status_icon_set_visible(tray_status_icon, TRUE);
+G_GNUC_END_IGNORE_DEPRECATIONS
+#endif
+  (void)tooltip;
+}
+
+static void tray_hide_icon() {
+#ifdef PARLEY_HAVE_APPINDICATOR
+  if (tray_indicator != nullptr) {
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    app_indicator_set_status(tray_indicator, APP_INDICATOR_STATUS_PASSIVE);
+G_GNUC_END_IGNORE_DEPRECATIONS
+  }
+#else
+  if (tray_status_icon != nullptr) {
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    gtk_status_icon_set_visible(tray_status_icon, FALSE);
+G_GNUC_END_IGNORE_DEPRECATIONS
+  }
+#endif
+}
+
+static void tray_method_call_cb(FlMethodChannel* channel,
+                                FlMethodCall* method_call, gpointer user_data) {
+  (void)channel;
+  GtkWindow* window = GTK_WINDOW(user_data);
+  tray_window = window;
+  const gchar* method = fl_method_call_get_name(method_call);
+  if (g_strcmp0(method, "update") == 0) {
+    FlValue* args = fl_method_call_get_args(method_call);
+    if (tray_state != nullptr) fl_value_unref(tray_state);
+    tray_state = args != nullptr ? fl_value_ref(args) : nullptr;
+    const gboolean enabled = tray_bool(tray_state, "enabled", FALSE);
+    if (enabled) {
+      tray_refresh_icon(tray_string(tray_state, "status", "Idle"));
+    } else {
+      tray_hide_icon();
+    }
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_success_response_new(fl_value_new_bool(TRUE)));
+    fl_method_call_respond(method_call, response, nullptr);
+  } else {
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+    fl_method_call_respond(method_call, response, nullptr);
+  }
+}
+
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
@@ -303,6 +706,11 @@ static void my_application_activate(GApplication* application) {
       "parley/notifications", FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(
       notifications_channel, notifications_method_call_cb, window, nullptr);
+  tray_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)), "parley/tray",
+      FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      tray_channel, tray_method_call_cb, window, nullptr);
   g_signal_connect(window, "window-state-event",
                    G_CALLBACK(window_state_event_cb), nullptr);
 

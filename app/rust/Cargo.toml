@@ -78,6 +78,11 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", 
 serde = { workspace = true }
 toml = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# XDG GlobalShortcuts portal for system-wide hotkeys on Wayland desktops.
+ashpd = { workspace = true, features = ["global_shortcuts"] }
+futures-util = { workspace = true }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # Oboe (through cpal) resolves the Android AudioManager through
 # ndk-context. The Dart VM's dynamic-library load does not run JNI

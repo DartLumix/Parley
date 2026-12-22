@@ -193,8 +193,18 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
 async fn read_head(stream: &mut TcpStream) -> io::Result<Option<RequestHead>> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 512];
+    // One deadline for the whole request head: a client trickling one
+    // byte per read interval must not hold the connection forever.
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
     loop {
-        let n = match timeout(IO_TIMEOUT, stream.read(&mut chunk)).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "request head timed out",
+            ));
+        }
+        let n = match timeout(remaining, stream.read(&mut chunk)).await {
             Ok(Ok(0)) => return Ok(None),
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e),
@@ -418,8 +428,9 @@ pub(crate) async fn snapshot(
         .map(|user| {
             let (channel_id, muted, status) = match live.remove(&user.id) {
                 Some((channel, muted, status)) => (Some(channel), muted, status),
-                // Online but not in a voice channel.
-                None => (None, false, String::new()),
+                // Online but not in a voice channel: AFK text is
+                // account-wide state and still belongs in the snapshot.
+                None => (None, false, voice.status_of(user.id)),
             };
             RosterEntry {
                 id: user.id,

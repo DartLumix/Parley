@@ -23,6 +23,14 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 
+# Tray dashboard: Ayatana AppIndicator (StatusNotifierItem) when available,
+# with the runner's legacy GtkStatusIcon fallback otherwise.
+pkg_check_modules(APPINDICATOR IMPORTED_TARGET ayatana-appindicator3-0.1)
+if(APPINDICATOR_FOUND)
+  target_compile_definitions(${BINARY_NAME} PRIVATE PARLEY_HAVE_APPINDICATOR=1)
+  target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::APPINDICATOR)
+endif()
+
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 

@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicServerConfig;
@@ -266,7 +267,7 @@ async fn handle_connection(
     files_dir: PathBuf,
 ) {
     let peer = conn.remote_address();
-    match serve(
+    let result = serve(
         conn.clone(),
         &db,
         &registry,
@@ -275,12 +276,28 @@ async fn handle_connection(
         &moq_fingerprint,
         &files_dir,
     )
-    .await
-    {
-        Ok(()) => info!(%peer, "session ended"),
-        Err(e) => warn!(%peer, error = %e, "session failed"),
+    .await;
+    match &result {
+        Ok(()) => {
+            info!(%peer, "session ended");
+            // Ordinary end (including an AuthDenied reply): give the peer
+            // a bounded moment to read the final stream data before the
+            // connection is closed; it will normally close first.
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            conn.close(0u32.into(), b"session ended");
+        }
+        Err(e) => {
+            warn!(%peer, error = %e, "session failed");
+            conn.close(1u32.into(), b"session error");
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+        }
     }
-    conn.closed().await;
+}
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn handshake_timeout() -> Error {
+    Error::Session(parley_core::Error::Protocol("handshake timed out"))
 }
 
 async fn serve(
@@ -292,10 +309,14 @@ async fn serve(
     moq_fingerprint: &str,
     files_dir: &std::path::Path,
 ) -> Result<(), Error> {
-    let (mut tx, mut rx) = conn.accept_bi().await?;
+    let (mut tx, mut rx) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
+        .await
+        .map_err(|_| handshake_timeout())??;
 
     // --- Handshake ---
-    let hello: Hello = session::read_message(&mut rx).await?;
+    let hello: Hello = tokio::time::timeout(HANDSHAKE_TIMEOUT, session::read_message(&mut rx))
+        .await
+        .map_err(|_| handshake_timeout())??;
     if hello.protocol_version != PROTOCOL_VERSION {
         return Err(Error::Session(parley_core::Error::Protocol(
             "unsupported protocol version",
@@ -314,7 +335,9 @@ async fn serve(
     .await?;
 
     // --- Auth (password or session token) ---
-    let auth: AuthRequest = session::read_message(&mut rx).await?;
+    let auth: AuthRequest = tokio::time::timeout(HANDSHAKE_TIMEOUT, session::read_message(&mut rx))
+        .await
+        .map_err(|_| handshake_timeout())??;
     let user_info = if !auth.session_token.is_empty() {
         db.verify_token(&auth.session_token).await?
     } else {
@@ -614,12 +637,15 @@ async fn handle_client_message(
                 return Ok(true);
             }
             let (msg_id, ts, _) = db.insert_message(chat.channel_id, info.id, &text).await?;
+            let username = registry
+                .username_of(info.id)
+                .unwrap_or_else(|| info.username.clone());
             registry.broadcast(ServerMessage {
                 body: Some(ServerBody::ChatMessage(parley_proto::ChatMessage {
                     message_id: msg_id,
                     channel_id: chat.channel_id,
                     user_id: info.id,
-                    username: info.username.clone(),
+                    username,
                     text,
                     timestamp_ms: ts,
                     pinned: false,
@@ -789,12 +815,15 @@ async fn handle_client_message(
             // sender. The target must be connected; an offline target is
             // simply not disturbed (the UI only offers online rows).
             if p.user_id != 0 && p.user_id != info.id {
+                let from_username = registry
+                    .username_of(info.id)
+                    .unwrap_or_else(|| info.username.clone());
                 let delivered = registry.send_to_user(
                     p.user_id,
                     ServerMessage {
                         body: Some(ServerBody::Poked(Poked {
                             from_user_id: info.id,
-                            from_username: info.username.clone(),
+                            from_username,
                             channel_id: voice.channel_of(media_id).unwrap_or(0),
                         })),
                     },
@@ -829,15 +858,21 @@ async fn handle_client_message(
             // The current password authorizes every profile change,
             // including an avatar-only one: a token alone must not let a
             // shared machine rewrite the account.
-            if db
-                .verify_user(&info.username, &p.current_password)
+            if !db
+                .verify_password_for_user(info.id, &p.current_password)
                 .await?
-                .is_none()
             {
                 reply_profile(tx, false, "current password is incorrect", "").await?;
                 return Ok(true);
             }
 
+            // Another device may have renamed the account since this
+            // session registered; keep the local copy in step with the
+            // registry so rename comparison and replies use the live name.
+            let current_username = registry
+                .username_of(info.id)
+                .unwrap_or_else(|| info.username.clone());
+            info.username = current_username.clone();
             let new_username = p.new_username.trim();
             if new_username.chars().count() > 32 || new_username.chars().any(char::is_control) {
                 reply_profile(tx, false, "username must be 1-32 characters", "").await?;
@@ -856,14 +891,18 @@ async fn handle_client_message(
                     reply_profile(tx, false, "unsupported picture format", "").await?;
                     return Ok(true);
                 }
+                if !avatar_bytes_match_mime(&p.avatar, &p.avatar_mime) {
+                    reply_profile(tx, false, "picture bytes do not match the format", "").await?;
+                    return Ok(true);
+                }
             }
 
-            let rename =
-                (!new_username.is_empty() && new_username != info.username).then_some(new_username);
+            let rename = (!new_username.is_empty() && new_username != current_username)
+                .then_some(new_username);
             let repass = (!p.new_password.is_empty()).then_some(p.new_password.as_str());
             let avatar_change = !p.avatar.is_empty() || p.clear_avatar;
             if rename.is_none() && repass.is_none() && !avatar_change {
-                reply_profile(tx, false, "nothing to change", &info.username).await?;
+                reply_profile(tx, false, "nothing to change", &current_username).await?;
                 return Ok(true);
             }
 
@@ -1119,6 +1158,15 @@ fn route_datagram(
     registry: &Arc<SessionRegistry>,
     voice: &Arc<VoiceManager>,
 ) {
+    if data.len() > parley_proto::media::MAX_DATAGRAM_SIZE {
+        warn!(
+            user_id = sender.id,
+            media_id,
+            bytes = data.len(),
+            "oversized media datagram dropped"
+        );
+        return;
+    }
     let decoded = match parley_proto::media::decode(data) {
         Ok(d) => d,
         Err(e) => {
@@ -1225,6 +1273,19 @@ fn avatar_mime_ok(mime: &str) -> bool {
         mime,
         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
     )
+}
+
+/// Reject bytes whose magic header does not match the declared image
+/// type, so a client never stores an executable/HTML payload behind an
+/// image MIME label.
+fn avatar_bytes_match_mime(bytes: &[u8], mime: &str) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
 }
 
 /// One profile-result reply. Every failure is an ordinary answer, never a

@@ -131,6 +131,9 @@ async fn upload_blob(
     let kind = BlobKind::try_from(upload.kind).unwrap_or(BlobKind::ChatFile);
     match kind {
         BlobKind::ChatFile => {
+            if upload.size == 0 {
+                return Ok(reply_err("file is empty"));
+            }
             if upload.size > MAX_CHAT_FILE_BYTES {
                 return Ok(reply_err("file is larger than 100 MB"));
             }
@@ -387,7 +390,9 @@ async fn stream_file(
         let want = buf.len().min(left as usize);
         let read = file.read(&mut buf[..want]).await?;
         if read == 0 {
-            break;
+            return Err(Error::Internal(
+                "attachment is shorter on disk than its recorded size".into(),
+            ));
         }
         tx.write_all(&buf[..read]).await?;
         left -= read as u64;

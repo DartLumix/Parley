@@ -11,6 +11,7 @@ import 'api/login.dart';
 import 'api/players.dart';
 import 'api/session.dart';
 import 'api/settings.dart';
+import 'api/shortcuts.dart';
 import 'api/soundboard.dart';
 import 'api/video.dart';
 import 'api/video/imp.dart';
@@ -87,6 +88,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   dco_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerUnboundedSenderSessionEvent(
     dynamic raw,
   );
+
+  @protected
+  RustStreamSink<String> dco_decode_StreamSink_String_Sse(dynamic raw);
 
   @protected
   RustStreamSink<SessionEvent> dco_decode_StreamSink_session_event_Sse(
@@ -169,6 +173,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<ShareAudioPlayer> dco_decode_list_share_audio_player(dynamic raw);
 
   @protected
+  List<ShortcutBinding> dco_decode_list_shortcut_binding(dynamic raw);
+
+  @protected
   List<VoiceEntry> dco_decode_list_voice_entry(dynamic raw);
 
   @protected
@@ -221,6 +228,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ShareStats dco_decode_share_stats(dynamic raw);
+
+  @protected
+  ShortcutBinding dco_decode_shortcut_binding(dynamic raw);
 
   @protected
   SoundboardStatus dco_decode_soundboard_status(dynamic raw);
@@ -291,6 +301,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   UnboundedSenderSessionEvent
   sse_decode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerUnboundedSenderSessionEvent(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<String> sse_decode_StreamSink_String_Sse(
     SseDeserializer deserializer,
   );
 
@@ -391,6 +406,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<ShortcutBinding> sse_decode_list_shortcut_binding(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<VoiceEntry> sse_decode_list_voice_entry(SseDeserializer deserializer);
 
   @protected
@@ -453,6 +473,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ShareStats sse_decode_share_stats(SseDeserializer deserializer);
+
+  @protected
+  ShortcutBinding sse_decode_shortcut_binding(SseDeserializer deserializer);
 
   @protected
   SoundboardStatus sse_decode_soundboard_status(SseDeserializer deserializer);
@@ -533,6 +556,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void
   sse_encode_RustOpaque_flutter_rust_bridgefor_generatedRustAutoOpaqueInnerUnboundedSenderSessionEvent(
     UnboundedSenderSessionEvent self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_String_Sse(
+    RustStreamSink<String> self,
     SseSerializer serializer,
   );
 
@@ -660,6 +689,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_shortcut_binding(
+    List<ShortcutBinding> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_voice_entry(
     List<VoiceEntry> self,
     SseSerializer serializer,
@@ -745,6 +780,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_share_stats(ShareStats self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_shortcut_binding(
+    ShortcutBinding self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_soundboard_status(

@@ -148,11 +148,20 @@ impl RecvPipeline {
         let mut produced = 0;
         while produced < max_frames {
             match self.jitter.pop() {
-                (PopOutcome::Packet, Some(packet)) => {
-                    let samples = self.decoder.decode(&packet)?;
-                    out.extend(samples.iter().map(|&s| s as f32 / 32768.0));
-                    self.frames += 1;
-                }
+                (PopOutcome::Packet, Some(packet)) => match self.decoder.decode(&packet) {
+                    Ok(samples) => {
+                        out.extend(samples.iter().map(|&s| s as f32 / 32768.0));
+                        self.frames += 1;
+                    }
+                    Err(_) => {
+                        // One corrupt packet must not discard audio already
+                        // produced in this pull: conceal it with PLC and keep
+                        // draining the rest of the buffer.
+                        self.gaps += 1;
+                        let samples = self.decoder.decode(&[])?;
+                        out.extend(samples.iter().map(|&s| s as f32 / 32768.0));
+                    }
+                },
                 (PopOutcome::Gap, _) => {
                     self.gaps += 1;
                     // Lost frame. If the immediate successor is buffered,
@@ -239,5 +248,16 @@ mod tests {
         let spread = tail.iter().cloned().fold(f32::MIN, f32::max)
             - tail.iter().cloned().fold(f32::MAX, f32::min);
         assert!(spread < 0.02, "decoded constant signal spread {spread}");
+    }
+
+    #[test]
+    fn corrupt_packet_is_concealed_not_fatal() {
+        let mut recv = RecvPipeline::new(3).unwrap();
+        recv.push_packet(0, &[0xff; 64]);
+        let mut out = Vec::new();
+        recv.pull_pcm(&mut out, 4)
+            .expect("bad packet must be concealed");
+        assert_eq!(out.len(), SAMPLES_PER_FRAME);
+        assert_eq!(recv.gaps, 1);
     }
 }

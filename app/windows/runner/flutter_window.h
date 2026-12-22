@@ -6,6 +6,7 @@
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -41,7 +42,28 @@ class FlutterWindow : public Win32Window {
       notifications_channel_;
   NOTIFYICONDATAW tray_icon_{};
   bool tray_icon_added_ = false;
+  bool notifications_used_ = false;
   bool ShowNotification(const std::wstring& title, const std::wstring& body);
+  bool EnsureTrayIcon();
+  void UpdateTrayTooltip(const std::string& status);
+
+  // Opt-in tray quick-control dashboard (`parley/tray`,
+  // app/lib/src/tray.dart). Dart pushes the complete state; the Win32
+  // menu is built from it and each click goes back as an `action` call.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      tray_channel_;
+  bool tray_enabled_ = false;
+  flutter::EncodableMap tray_state_;
+  void ShowTrayMenu();
+  void InvokeTrayAction(const std::string& action, const std::string& id);
+
+  // System-wide shortcuts (`parley/shortcuts`, app/lib/src/shortcuts.dart).
+  // RegisterHotKey delivers WM_HOTKEY to this window even when unfocused.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      shortcuts_channel_;
+  std::map<UINT, std::string> hotkey_actions_;
+  void RegisterShortcuts(const flutter::EncodableMap& bindings);
+  void UnregisterShortcuts();
 
   // A balloon has no action button, so a share-audio offer turns the
   // balloon click itself into the "Include" action: these hold the offer

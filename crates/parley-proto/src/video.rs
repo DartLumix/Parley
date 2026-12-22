@@ -464,6 +464,20 @@ impl VideoAssembler {
         self.waiting_for_keyframe
     }
 
+    /// Force the assembler back into drop-until-keyframe mode. Called
+    /// when the decoder is rebuilt after an error: the new decoder has no
+    /// reference frames, so feeding it a delta would only produce noise.
+    pub fn require_keyframe(&mut self) {
+        if let Some(id) = self.current_frame_id {
+            self.frames_dropped += 1;
+            self.note_missed(id);
+        }
+        self.current.clear();
+        self.current_frame_id = None;
+        self.current_bytes = 0;
+        self.waiting_for_keyframe = true;
+    }
+
     /// Pop one completed frame, if any.
     pub fn pop_frame(&mut self) -> Option<AssembledFrame> {
         self.output.pop_front()
@@ -869,6 +883,26 @@ mod tests {
             asm.push_fragment(f);
         }
         assert_eq!(asm.gap_rate_permille(), 0);
+    }
+
+    #[test]
+    fn require_keyframe_drops_deltas_until_next_idr() {
+        let mut asm = VideoAssembler::new();
+        for f in decode_all(&fragments(0, true, &[0x11; 900], 0)) {
+            asm.push_fragment(f);
+        }
+        assert_eq!(asm.pop_frame().unwrap().frame_id, 0);
+        asm.require_keyframe();
+        assert!(asm.needs_keyframe());
+        for f in decode_all(&fragments(1, false, &[0x22; 500], 5)) {
+            asm.push_fragment(f);
+        }
+        assert!(asm.pop_frame().is_none(), "delta after rebuild must wait");
+        for f in decode_all(&fragments(2, true, &[0x33; 900], 10)) {
+            asm.push_fragment(f);
+        }
+        assert_eq!(asm.pop_frame().unwrap().frame_id, 2);
+        assert!(!asm.needs_keyframe());
     }
 
     #[test]

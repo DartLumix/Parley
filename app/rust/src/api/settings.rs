@@ -75,6 +75,17 @@ pub struct AppSettings {
     /// Folder auto-downloaded attachments are saved in. Empty means the
     /// Parley folder itself (the directory that holds `settings.toml`).
     pub auto_download_dir: String,
+    /// Show the opt-in Parley tray dashboard (audio, sharing and channel
+    /// controls) on desktop systems. Off by default.
+    pub system_tray: bool,
+    /// Global shortcut that toggles the microphone mute; empty = off.
+    pub shortcut_toggle_mute: String,
+    /// Global shortcut that toggles deafen/output mute; empty = off.
+    pub shortcut_toggle_deafen: String,
+    /// Global shortcut that toggles AFK; empty = off.
+    pub shortcut_toggle_afk: String,
+    /// Global shortcut that stops our own screen/camera stream; empty = off.
+    pub shortcut_close_stream: String,
 }
 
 impl Default for AppSettings {
@@ -116,6 +127,11 @@ impl Default for AppSettings {
             chat_notifications: true,
             auto_download_max_mb: 0,
             auto_download_dir: String::new(),
+            system_tray: false,
+            shortcut_toggle_mute: String::new(),
+            shortcut_toggle_deafen: String::new(),
+            shortcut_toggle_afk: String::new(),
+            shortcut_close_stream: String::new(),
         }
     }
 }
@@ -326,6 +342,11 @@ mod tests {
         assert!(parsed.chat_notifications, "chat notifications start on");
         assert_eq!(parsed.auto_download_max_mb, 0, "auto-download starts off");
         assert_eq!(parsed.auto_download_dir, "");
+        assert!(!parsed.system_tray, "the tray dashboard stays opt-in");
+        assert_eq!(parsed.shortcut_toggle_mute, "");
+        assert_eq!(parsed.shortcut_toggle_deafen, "");
+        assert_eq!(parsed.shortcut_toggle_afk, "");
+        assert_eq!(parsed.shortcut_close_stream, "");
         assert_eq!(parsed.echo_level, AppSettings::default().echo_level);
         assert_eq!(parsed.noise_level, AppSettings::default().noise_level);
     }
@@ -362,6 +383,11 @@ mod tests {
             chat_notifications: false,
             auto_download_max_mb: 5,
             auto_download_dir: "/tmp/parley-attachments".to_string(),
+            system_tray: true,
+            shortcut_toggle_mute: "ctrl+alt+m".to_string(),
+            shortcut_toggle_deafen: "ctrl+alt+d".to_string(),
+            shortcut_toggle_afk: "ctrl+alt+a".to_string(),
+            shortcut_close_stream: "ctrl+alt+s".to_string(),
         };
         write(&path, &settings).expect("write");
         assert_eq!(read_at(&path).expect("read"), settings);
@@ -401,6 +427,11 @@ mod tests {
             chat_notifications: false,
             auto_download_max_mb: 10,
             auto_download_dir: "/tmp/parley-attachments-live".to_string(),
+            system_tray: true,
+            shortcut_toggle_mute: "ctrl+shift+m".to_string(),
+            shortcut_toggle_deafen: "ctrl+shift+d".to_string(),
+            shortcut_toggle_afk: "ctrl+shift+a".to_string(),
+            shortcut_close_stream: "ctrl+shift+s".to_string(),
         };
         install(settings.clone());
         assert_eq!(load(), settings);

@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -388143931;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1089528013;
 
 // Section: executor
 
@@ -685,6 +685,42 @@ fn wire__crate__api__login__forget_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::login::forget()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__shortcuts__global_shortcut_events_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "global_shortcut_events",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sink =
+                <StreamSink<String, flutter_rust_bridge::for_generated::SseCodec>>::sse_decode(
+                    &mut deserializer,
+                );
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::shortcuts::global_shortcut_events(api_sink)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1568,6 +1604,40 @@ fn wire__crate__api__session__probe_server_impl(
             move |context| {
                 transform_result_sse::<_, String>((move || {
                     let output_ok = crate::api::session::probe_server(api_server)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__shortcuts__register_global_shortcuts_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "register_global_shortcuts",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_bindings =
+                <Vec<crate::api::shortcuts::ShortcutBinding>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, String>((move || {
+                    let output_ok = crate::api::shortcuts::register_global_shortcuts(api_bindings)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -2596,6 +2666,14 @@ impl SseDecode
     }
 }
 
+impl SseDecode for StreamSink<String, flutter_rust_bridge::for_generated::SseCodec> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <String>::sse_decode(deserializer);
+        return StreamSink::deserialize(inner);
+    }
+}
+
 impl SseDecode
     for StreamSink<crate::api::session::SessionEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
@@ -2632,6 +2710,11 @@ impl SseDecode for crate::api::settings::AppSettings {
         let mut var_chatNotifications = <bool>::sse_decode(deserializer);
         let mut var_autoDownloadMaxMb = <u32>::sse_decode(deserializer);
         let mut var_autoDownloadDir = <String>::sse_decode(deserializer);
+        let mut var_systemTray = <bool>::sse_decode(deserializer);
+        let mut var_shortcutToggleMute = <String>::sse_decode(deserializer);
+        let mut var_shortcutToggleDeafen = <String>::sse_decode(deserializer);
+        let mut var_shortcutToggleAfk = <String>::sse_decode(deserializer);
+        let mut var_shortcutCloseStream = <String>::sse_decode(deserializer);
         return crate::api::settings::AppSettings {
             hw_encode: var_hwEncode,
             show_share_preview: var_showSharePreview,
@@ -2648,6 +2731,11 @@ impl SseDecode for crate::api::settings::AppSettings {
             chat_notifications: var_chatNotifications,
             auto_download_max_mb: var_autoDownloadMaxMb,
             auto_download_dir: var_autoDownloadDir,
+            system_tray: var_systemTray,
+            shortcut_toggle_mute: var_shortcutToggleMute,
+            shortcut_toggle_deafen: var_shortcutToggleDeafen,
+            shortcut_toggle_afk: var_shortcutToggleAfk,
+            shortcut_close_stream: var_shortcutCloseStream,
         };
     }
 }
@@ -2863,6 +2951,20 @@ impl SseDecode for Vec<crate::api::players::ShareAudioPlayer> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::players::ShareAudioPlayer>::sse_decode(
+                deserializer,
+            ));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::shortcuts::ShortcutBinding> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::shortcuts::ShortcutBinding>::sse_decode(
                 deserializer,
             ));
         }
@@ -3169,6 +3271,20 @@ impl SseDecode for crate::api::video::ShareStats {
     }
 }
 
+impl SseDecode for crate::api::shortcuts::ShortcutBinding {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <String>::sse_decode(deserializer);
+        let mut var_label = <String>::sse_decode(deserializer);
+        let mut var_trigger = <String>::sse_decode(deserializer);
+        return crate::api::shortcuts::ShortcutBinding {
+            id: var_id,
+            label: var_label,
+            trigger: var_trigger,
+        };
+    }
+}
+
 impl SseDecode for crate::api::soundboard::SoundboardStatus {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3323,90 +3439,102 @@ fn pde_ffi_dispatcher_primary_impl(
         14 => wire__crate__api__blob__fetch_chat_file_impl(port, ptr, rust_vec_len, data_len),
         15 => wire__crate__api__session__fetch_history_impl(port, ptr, rust_vec_len, data_len),
         16 => wire__crate__api__login__forget_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__session__hw_encode_enabled_impl(port, ptr, rust_vec_len, data_len),
-        18 => {
+        17 => wire__crate__api__shortcuts__global_shortcut_events_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        18 => wire__crate__api__session__hw_encode_enabled_impl(port, ptr, rust_vec_len, data_len),
+        19 => {
             wire__crate__api__session__hw_encode_supported_impl(port, ptr, rust_vec_len, data_len)
         }
-        19 => wire__crate__api__session__is_connected_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__session__join_voice_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__session__leave_voice_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__session__list_channels_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__players__list_share_audio_players_impl(
+        20 => wire__crate__api__session__is_connected_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__session__join_voice_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__session__leave_voice_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__session__list_channels_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__players__list_share_audio_players_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        24 => wire__crate__api__login__load_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__settings__load_impl(port, ptr, rust_vec_len, data_len),
-        26 => {
+        25 => wire__crate__api__login__load_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__settings__load_impl(port, ptr, rust_vec_len, data_len),
+        27 => {
             wire__crate__api__session__log_out_other_devices_impl(port, ptr, rust_vec_len, data_len)
         }
-        27 => wire__crate__api__session__manage_add_user_impl(port, ptr, rust_vec_len, data_len),
-        28 => {
+        28 => wire__crate__api__session__manage_add_user_impl(port, ptr, rust_vec_len, data_len),
+        29 => {
             wire__crate__api__session__manage_create_channel_impl(port, ptr, rust_vec_len, data_len)
         }
-        29 => {
+        30 => {
             wire__crate__api__session__manage_delete_channel_impl(port, ptr, rust_vec_len, data_len)
         }
-        30 => wire__crate__api__session__manage_kick_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__session__manage_remove_user_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__session__manage_state_impl(port, ptr, rust_vec_len, data_len),
-        33 => {
+        31 => wire__crate__api__session__manage_kick_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__session__manage_remove_user_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__session__manage_state_impl(port, ptr, rust_vec_len, data_len),
+        34 => {
             wire__crate__api__session__manage_update_channel_impl(port, ptr, rust_vec_len, data_len)
         }
-        34 => wire__crate__api__session__manage_update_user_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__session__mic_level_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__session__pin_message_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__soundboard__play_personal_sound_impl(
+        35 => wire__crate__api__session__manage_update_user_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__session__mic_level_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__session__pin_message_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__soundboard__play_personal_sound_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        38 => wire__crate__api__session__play_voice_chime_impl(port, ptr, rust_vec_len, data_len),
-        39 => {
+        39 => wire__crate__api__session__play_voice_chime_impl(port, ptr, rust_vec_len, data_len),
+        40 => {
             wire__crate__api__session__poke_share_keyframe_impl(port, ptr, rust_vec_len, data_len)
         }
-        40 => wire__crate__api__session__poke_user_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__session__probe_server_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__session__request_avatar_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__session__request_presence_impl(port, ptr, rust_vec_len, data_len),
-        44 => {
-            wire__crate__api__session__request_voice_states_impl(port, ptr, rust_vec_len, data_len)
-        }
-        45 => wire__crate__api__login__save_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__settings__save_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__session__screen_share_supported_impl(
+        41 => wire__crate__api__session__poke_user_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__session__probe_server_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__shortcuts__register_global_shortcuts_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        48 => wire__crate__api__session__send_chat_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__session__set_hw_encode_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__session__set_mic_muted_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__session__set_output_muted_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__session__set_screen_watched_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__session__set_share_audio_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__session__set_share_volume_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__session__set_status_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__session__set_user_volume_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__video__share_preview_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__video__share_stats_impl(port, ptr, rust_vec_len, data_len),
-        59 => {
+        44 => wire__crate__api__session__request_avatar_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__session__request_presence_impl(port, ptr, rust_vec_len, data_len),
+        46 => {
+            wire__crate__api__session__request_voice_states_impl(port, ptr, rust_vec_len, data_len)
+        }
+        47 => wire__crate__api__login__save_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__settings__save_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__session__screen_share_supported_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        50 => wire__crate__api__session__send_chat_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__session__set_hw_encode_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__session__set_mic_muted_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__session__set_output_muted_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__session__set_screen_watched_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__session__set_share_audio_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__session__set_share_volume_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__session__set_status_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__session__set_user_volume_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__video__share_preview_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__video__share_stats_impl(port, ptr, rust_vec_len, data_len),
+        61 => {
             wire__crate__api__soundboard__soundboard_status_impl(port, ptr, rust_vec_len, data_len)
         }
-        60 => wire__crate__api__session__start_screen_share_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__session__stop_screen_share_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__session__trust_server_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__session__update_profile_impl(port, ptr, rust_vec_len, data_len),
-        64 => {
+        62 => wire__crate__api__session__start_screen_share_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__session__stop_screen_share_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__session__trust_server_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__session__update_profile_impl(port, ptr, rust_vec_len, data_len),
+        66 => {
             wire__crate__api__session__update_screen_share_impl(port, ptr, rust_vec_len, data_len)
         }
-        65 => wire__crate__api__blob__upload_chat_file_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__video__video_prepare_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__session__voice_levels_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__blob__upload_chat_file_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__video__video_prepare_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__session__voice_levels_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3499,6 +3627,11 @@ impl flutter_rust_bridge::IntoDart for crate::api::settings::AppSettings {
             self.chat_notifications.into_into_dart().into_dart(),
             self.auto_download_max_mb.into_into_dart().into_dart(),
             self.auto_download_dir.into_into_dart().into_dart(),
+            self.system_tray.into_into_dart().into_dart(),
+            self.shortcut_toggle_mute.into_into_dart().into_dart(),
+            self.shortcut_toggle_deafen.into_into_dart().into_dart(),
+            self.shortcut_toggle_afk.into_into_dart().into_dart(),
+            self.shortcut_close_stream.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -3876,6 +4009,28 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::video::ShareStats>
     }
 }
 // Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::shortcuts::ShortcutBinding {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.label.into_into_dart().into_dart(),
+            self.trigger.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::shortcuts::ShortcutBinding
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::shortcuts::ShortcutBinding>
+    for crate::api::shortcuts::ShortcutBinding
+{
+    fn into_into_dart(self) -> crate::api::shortcuts::ShortcutBinding {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
 impl flutter_rust_bridge::IntoDart for crate::api::soundboard::SoundboardStatus {
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
@@ -4047,6 +4202,13 @@ impl SseEncode
     }
 }
 
+impl SseEncode for StreamSink<String, flutter_rust_bridge::for_generated::SseCodec> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        unimplemented!("")
+    }
+}
+
 impl SseEncode
     for StreamSink<crate::api::session::SessionEvent, flutter_rust_bridge::for_generated::SseCodec>
 {
@@ -4081,6 +4243,11 @@ impl SseEncode for crate::api::settings::AppSettings {
         <bool>::sse_encode(self.chat_notifications, serializer);
         <u32>::sse_encode(self.auto_download_max_mb, serializer);
         <String>::sse_encode(self.auto_download_dir, serializer);
+        <bool>::sse_encode(self.system_tray, serializer);
+        <String>::sse_encode(self.shortcut_toggle_mute, serializer);
+        <String>::sse_encode(self.shortcut_toggle_deafen, serializer);
+        <String>::sse_encode(self.shortcut_toggle_afk, serializer);
+        <String>::sse_encode(self.shortcut_close_stream, serializer);
     }
 }
 
@@ -4242,6 +4409,16 @@ impl SseEncode for Vec<crate::api::players::ShareAudioPlayer> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::players::ShareAudioPlayer>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::shortcuts::ShortcutBinding> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::shortcuts::ShortcutBinding>::sse_encode(item, serializer);
         }
     }
 }
@@ -4441,6 +4618,15 @@ impl SseEncode for crate::api::video::ShareStats {
         <u64>::sse_encode(self.width, serializer);
         <u64>::sse_encode(self.height, serializer);
         <u64>::sse_encode(self.fps, serializer);
+    }
+}
+
+impl SseEncode for crate::api::shortcuts::ShortcutBinding {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.label, serializer);
+        <String>::sse_encode(self.trigger, serializer);
     }
 }
 

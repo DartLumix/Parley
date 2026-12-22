@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:parley/src/rust/api/settings.dart';
 import 'package:parley/src/widgets/settings_page.dart';
@@ -25,6 +26,11 @@ void main() {
     chatNotifications: true,
     autoDownloadMaxMb: 0,
     autoDownloadDir: '',
+    systemTray: false,
+    shortcutToggleMute: '',
+    shortcutToggleDeafen: '',
+    shortcutToggleAfk: '',
+    shortcutCloseStream: '',
   );
 
   Future<AudioDevices> devices() async => const AudioDevices(
@@ -241,6 +247,117 @@ void main() {
 
     expect(saved.last.pokeNotifications, isTrue);
     expect(saved.last.echoCancel, initial.echoCancel, reason: 'one control');
+  });
+
+
+  testWidgets('the opt-in tray switch persists and stays off by default', (
+    tester,
+  ) async {
+    final saved = <AppSettings>[];
+    await tester.pumpWidget(host(saved));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('system-tray-switch')),
+      200,
+    );
+    expect(find.text('SYSTEM TRAY'), findsOneWidget);
+    final tile = tester.widget<SwitchListTile>(
+      find.byKey(const Key('system-tray-switch')),
+    );
+    expect(tile.value, isFalse);
+
+    await tester.tap(find.byKey(const Key('system-tray-switch')));
+    await tester.pumpAndSettle();
+    expect(saved.last.systemTray, isTrue);
+    expect(saved.last.shortcutToggleMute, '');
+    expect(saved.last.pokeNotifications, initial.pokeNotifications);
+  });
+
+  testWidgets('shortcut recorder saves combos and rejects overlaps', (
+    tester,
+  ) async {
+    final saved = <AppSettings>[];
+    await tester.pumpWidget(host(saved));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(find.text('Toggle mute'), 200);
+    expect(find.text('KEYBOARD SHORTCUTS'), findsOneWidget);
+    expect(find.text('Set shortcut'), findsWidgets);
+
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('shortcut-recorder-shortcutToggleMute')),
+        matching: find.byType(OutlinedButton),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyM);
+    await tester.pumpAndSettle();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyM);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(saved.last.shortcutToggleMute, 'ctrl+alt+m');
+
+    await tester.scrollUntilVisible(find.text('Toggle deafen'), 200);
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('shortcut-recorder-shortcutToggleDeafen')),
+        matching: find.byType(OutlinedButton),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyM);
+    await tester.pumpAndSettle();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyM);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.altLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(saved.last.shortcutToggleDeafen, '');
+    expect(find.textContaining('already used by Toggle mute'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('shortcut-recorder-shortcutToggleMute')),
+      -200,
+    );
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('shortcut-recorder-shortcutToggleMute')),
+        matching: find.byKey(const Key('shortcut-clear-button')),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(saved.last.shortcutToggleMute, '');
+  });
+
+  testWidgets('shortcut recorder says when a combo lacks a real modifier', (
+    tester,
+  ) async {
+    final saved = <AppSettings>[];
+    await tester.pumpWidget(host(saved));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(find.text('Toggle AFK'), 200);
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const Key('shortcut-recorder-shortcutToggleAfk')),
+        matching: find.byType(OutlinedButton),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.keyA);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+    expect(saved, isEmpty);
+    expect(find.textContaining('Use Ctrl, Alt or Super'), findsOneWidget);
   });
 
   testWidgets('echo and noise strength are separate persisted levels', (

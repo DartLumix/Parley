@@ -722,7 +722,7 @@ async fn probe(server: &str) -> Result<Probe, String> {
     let (addr, server_name) = parley_client::endpoint::resolve(server)?;
     let key = parley_client::endpoint::pin_key(server)?;
     let (pinned, path) = cert::load_pin(&key)?;
-    let (endpoint, seen) = cert::build_endpoint(None);
+    let (endpoint, seen) = cert::build_endpoint_for(addr, None);
     let connecting = endpoint
         .connect(addr, &server_name)
         .map_err(|e| e.to_string())?;
@@ -1502,6 +1502,20 @@ fn enable_voice(session_id: u32, channel_id: u64) {
                 }
             }
             Err(e) => {
+                // Do not leave the room subscriber (or its sender map)
+                // running when the audio devices failed to open.
+                let current = VOICE_EPOCH.load(Ordering::SeqCst);
+                if current == epoch {
+                    let mut sessions = SESSIONS.lock().unwrap();
+                    if let Some(s) = sessions.get_mut(&session_id) {
+                        if let Some(stop) = s.moq_room_stop.take() {
+                            let _ = stop.send(true);
+                        }
+                        #[cfg(feature = "video")]
+                        s.moq_senders.clear();
+                        s.share_channel.store(0, Ordering::Relaxed);
+                    }
+                }
                 crate::android_log::error(&format!("voice: enable failed: {e}"));
                 eprintln!("voice: enable failed: {e}");
             }
@@ -1637,11 +1651,13 @@ async fn connect_async(server: String, user: String, auth: Auth) -> Result<Sessi
     // trust decision rather than two.
     let pin_key = parley_client::endpoint::pin_key(&server)?;
     let (pin, hosts_path) = cert::load_pin(&pin_key)?;
-    let (endpoint, seen) = cert::build_endpoint(pin.clone());
-    let conn = endpoint
+    let (endpoint, seen) = cert::build_endpoint_for(addr, pin.clone());
+    let connecting = endpoint
         .connect(addr, &server_name)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let conn = tokio::time::timeout(Duration::from_secs(15), connecting)
         .await
+        .map_err(|_| format!("no QUIC handshake with {server} within 15 s"))?
         .map_err(|e| {
             // A changed certificate is a decision for the user, not a
             // transport failure to dump on them: name both digests and
@@ -1686,7 +1702,9 @@ async fn connect_async(server: String, user: String, auth: Auth) -> Result<Sessi
     )
     .await
     .map_err(|e| format!("auth send: {e}"))?;
-    let payload = read_frame(&mut rx).await?;
+    let payload = tokio::time::timeout(Duration::from_secs(15), read_frame(&mut rx))
+        .await
+        .map_err(|_| "the server did not answer the login within 15 s".to_string())??;
     let ok = if let Ok(ok) = AuthOk::decode(payload.as_slice()) {
         ok
     } else if let Ok(denied) = AuthDenied::decode(payload.as_slice()) {

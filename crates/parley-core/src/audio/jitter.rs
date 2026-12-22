@@ -63,6 +63,9 @@ pub struct JitterBuffer {
     /// Monotonic frame counter of arrival times.
     clock_frames: f32,
     started_at: Option<std::time::Instant>,
+    /// Last packet used for the inter-arrival jitter estimate.
+    jitter_last_seq: Option<u16>,
+    jitter_last_arrival: Option<f32>,
     /// 6h: pops since the last shed (rate limiter). Starts DISARMED: a
     /// fresh playhead (lock-on, or right after overflow dropped a
     /// batch) must not shed — that backlog is pre-accounted. Arms after
@@ -90,6 +93,8 @@ impl JitterBuffer {
             jitter_frames: 0.0,
             clock_frames: 0.0,
             started_at: None,
+            jitter_last_seq: None,
+            jitter_last_arrival: None,
             pops_since_shed: 0,
             late_dropped: 0,
             dup_dropped: 0,
@@ -102,7 +107,6 @@ impl JitterBuffer {
     /// Feed one received packet. `packet` is copied.
     pub fn push(&mut self, seq: u16, packet: &[u8]) {
         let now = self.tick();
-        self.update_jitter(seq, now);
         // 6.9: stream-reset detection. One sender_id can carry two
         // encoding pipelines with independent seq counters — the
         // share-audio mux and the speech encoder hand the mic between
@@ -126,8 +130,14 @@ impl JitterBuffer {
                 // post-reset stream is never mistaken for backlog.
                 self.pops_since_shed = 0;
                 self.resets += 1;
+                // A discontinuity is not inter-arrival jitter; start
+                // the estimator fresh instead of spiking the target.
+                self.jitter_frames = 0.0;
+                self.jitter_last_seq = None;
+                self.jitter_last_arrival = None;
             }
         }
+        self.update_jitter(seq, now);
         // Duplicate of a still-buffered packet: keep the newest copy.
         if let Some(entry) = self.pending.iter_mut().find(|(s, _)| *s == seq) {
             entry.1 = packet.to_vec();
@@ -266,11 +276,29 @@ impl JitterBuffer {
         delta
     }
 
-    /// RFC 3550 A.8 inter-arrival jitter estimate, in frame units.
-    fn update_jitter(&mut self, _seq: u16, _delta_frames: f32) {
-        // Arrival-time based jitter needs per-packet arrival timestamps;
-        // full implementation arrives with the client pipeline where
-        // pacing is real. Meanwhile keep the constant default target.
+    /// RFC 3550 A.8-style inter-arrival jitter estimate, in frame units.
+    /// For a packet `diff` sequence numbers ahead of the previous one,
+    /// the expected arrival gap is `diff` frames; the absolute deviation
+    /// of the real gap from that expectation feeds the smoothed estimate
+    /// (gain 1/16). Out-of-order, duplicate and reset packets do not
+    /// update the baseline.
+    fn update_jitter(&mut self, seq: u16, arrival_frames: f32) {
+        if let (Some(last_seq), Some(last_arrival)) =
+            (self.jitter_last_seq, self.jitter_last_arrival)
+        {
+            let diff = seq.wrapping_sub(last_seq);
+            if diff == 0 || diff >= 0x8000 {
+                return;
+            }
+            // Arrival time is measured in whole frames, so one sequence
+            // step is expected to arrive exactly one frame later.
+            let expected = f32::from(diff);
+            let actual = arrival_frames - last_arrival;
+            let deviation = (actual - expected).abs();
+            self.jitter_frames += (deviation - self.jitter_frames) / 16.0;
+        }
+        self.jitter_last_seq = Some(seq);
+        self.jitter_last_arrival = Some(arrival_frames);
     }
 
     /// u16 sequence comparison that handles wraparound.
@@ -296,6 +324,29 @@ mod tests {
 
     fn pkt(seq: u8) -> Vec<u8> {
         vec![seq; 32]
+    }
+
+    #[test]
+    fn arrival_jitter_grows_the_target_depth() {
+        let mut jb = JitterBuffer::new();
+        // Steady 20 ms spacing: deviation is zero, target stays 2.
+        let mut arrival = 0.0f32;
+        for seq in 0..100u16 {
+            jb.update_jitter(seq, arrival);
+            arrival += 1.0;
+        }
+        assert!(jb.jitter_frames < 0.05, "steady spacing has no jitter");
+        assert_eq!(jb.target_depth(), 2);
+        // Alternating 60 ms / 0 ms gaps (3 then 0 frames against an
+        // expected 1): 2-frame deviation, smoothed toward 2 frames.
+        let mut seq = 100u16;
+        for i in 0..200 {
+            arrival += if i % 2 == 0 { 3.0 } else { 0.0 };
+            jb.update_jitter(seq, arrival);
+            seq = seq.wrapping_add(1);
+        }
+        assert!(jb.jitter_frames > 1.0, "jitter {}", jb.jitter_frames);
+        assert!(jb.target_depth() >= 3, "target {}", jb.target_depth());
     }
 
     #[test]

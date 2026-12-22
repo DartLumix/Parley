@@ -28,6 +28,7 @@ and MoQ media on 4445.
 | Adaptive publisher: capped VBR, 2 s IDR, FPS-first two-stage, snap-back | shipping | `parley-core` controller tests; live 1080p/30 screen share |
 | Camera share (Linux V4L2, Android Camera2) | shipping | format conversion and device-node parsing unit tests; Linux all-node discovery with YUYV first then raw-format fallback; Android release build; a live Linux camera run is still the manual check |
 | System notifications: chat messages (on by default) and opt-in pokes on Linux/Windows/Android, plus in-app poke notice and wheel volume on roster rows | shipping | server routing test; Dart widget/formatting tests; Linux GNotification/Windows balloon and Android notification runners are compile-checked only |
+| Opt-in desktop tray quick-control dashboard (audio, sharing, channels, online users, poke) and desktop global shortcuts (mute, deafen, AFK, close own stream) | shipping | settings persistence and Dart combo/overlap/recorder widget tests; Linux runner built with AppIndicator (GtkStatusIcon fallback syntax-checked); Linux portal trigger unit test; Windows runner cross-build only — live tray menus and portal/WM_HOTKEY activations are manual checks |
 | Flutter client: session, channels, chat, voice, share watch/send, fullscreen | shipping | widget tests, release bundle, live two-machine runs |
 | Windows client: voice, chat, share send/watch, WGC + WASAPI audio, MF codecs | shipping, cross-built | CI cross-build; no live Windows desktop in this repository's CI |
 | Android client: voice, chat, screen/camera share, MediaCodec, APK updater | shipping | release build; no live Android device in this repository's CI |
@@ -51,6 +52,14 @@ longer scale with the number or resolution of shares.
   runners' action callbacks are compile-checked only, not run live in CI.
   Android keeps the in-app notice and does not offer the switch or share
   audio.
+- **Tray dashboard and global shortcuts are desktop-only and opt-in.**
+  Linux shortcuts go through the XDG GlobalShortcuts portal, so a desktop
+  without that portal backend cannot bind them; Windows uses
+  `RegisterHotKey`. The tray is off by default, uses Ayatana AppIndicator
+  when the build found it and falls back to GtkStatusIcon otherwise.
+  Neither runner's live tray menu nor a live shortcut press is exercised
+  in CI; the portal registration, menu callbacks and Windows hotkey path
+  are compile-checked (plus Dart/Rust unit tests).
 - **Linux is the reference client.** The live two-machine media runs in
   this repository use Linux on both ends. Windows is verified by the
   cross-target build and unit tests; Android by the release build and

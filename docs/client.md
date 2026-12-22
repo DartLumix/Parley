@@ -26,7 +26,12 @@ Debian 13+, Fedora 40+ — and a PipeWire new enough to carry
 ships; Ubuntu 22.04's 0.3.48 cannot run this build).
 Screen sharing on Linux additionally needs a ScreenCast portal backend
 matching the desktop (`xdg-desktop-portal-hyprland`, `-wlr`, `-kde`,
-`-gnome`).
+`-gnome`). Global keyboard shortcuts use the desktop's GlobalShortcuts
+portal (`xdg-desktop-portal-hyprland` and `-kde` support it); a desktop
+without that portal leaves the shortcut fields inert. The opt-in tray
+dashboard uses StatusNotifierItem (Ayatana AppIndicator) when built with
+it (release bundles are), with a legacy GtkStatusIcon fallback; a desktop panel needs a tray host
+for either.
 
 **Windows.** Download `parley-<version>-windows-x86_64.zip`, extract it
 anywhere and run `parley.exe` — nothing to install. Voice with echo
@@ -192,11 +197,30 @@ same trust decision.
   It is an ordinary tile: open it to watch yourself big, expand it for
   the fullscreen page, or leave it small and keep an eye on the others. Its rate line is measured from the frames
   actually sent, so a 60 fps request on a machine that encodes 47 says 47.
+- **Tray dashboard** — Settings → *System tray* turns on an opt-in desktop
+  tray icon (off by default). Its menu mirrors the live app: a status line,
+  Audio (mute microphone, deafen, AFK), Sharing (share screen, share
+  camera, manage stream, stop sharing), Channels (switch or leave, with
+  the current channel checked), Online (who is online, which channel each
+  person is in, mute/AFK state, and Poke or Join actions) and Open Parley.
+  Share camera starts immediately with the saved caps; actions that open a
+  dialog bring the main window forward.
+- **Keyboard shortcuts** — desktop only (Settings → *Keyboard shortcuts*,
+  empty by default): *Toggle mute*, *Toggle deafen*, *Toggle AFK* and
+  *Close my stream (sender)*. Click *Set shortcut*, press a combination
+  (Esc cancels), and clear it with the × button. Combos need Ctrl, Alt or
+  Super plus a letter, digit, F1–F12, arrow or navigation key; overlaps
+  with another action are rejected. Shortcuts work system-wide while
+  Parley is open, even when its window is not focused. Audio/AFK actions
+  follow the same in-channel/deafen/AFK rules as the main controls; the
+  close-stream action stops your own screen or camera share. Android has
+  no shortcuts.
 - **Settings** — the gear in the app bar: video (hardware encoding,
   default share resolution and frame rate), audio (echo cancellation,
   which applies to the next channel you join), chat files (the
   auto-download size threshold and folder), notifications (chat-message
-  system notifications, on by default, and the opt-in poke banner), account
+  system notifications, on by default, and the opt-in poke banner),
+  system tray (desktop only), keyboard shortcuts (desktop only), account
   (the connected server and account, plus
   *Sign out*) and updates. Every control saves immediately to
   `~/.config/parley/settings.toml`; a preference that only takes effect at
@@ -289,6 +313,8 @@ folder.
 | I deafened but can still unmute my mic | while deafened the mic/AFK buttons are replaced by a disabled *Deafened* label; only the headset button undeafens, restoring both directions |
 | no system banner when someone pokes me | it is opt-in: Settings → Notifications › *Poke notifications*. Linux needs a running notification service; the in-app notice and the cue work without it |
 | no system banner for new chat messages | check Settings → Notifications › *Chat notifications* (on by default). On Android 13+ allow notification permission; the system may also hide Parley's channel in its notification settings |
+| no tray icon when the tray dashboard is on | check Settings → System tray is on and the desktop panel has a tray host (StatusNotifierItem/AppIndicator, or legacy tray icons); the app hides the icon immediately when the switch is off |
+| a global shortcut does nothing | check the combo is saved in Settings → Keyboard shortcuts and not duplicated; on Linux the desktop needs a GlobalShortcuts portal backend (Hyprland and KDE provide one) — the desktop may also ask you to confirm or reassign the shortcut when it changes |
 | Share screen › *Camera* says no usable camera | Parley checks every `/dev/video*` node, including virtual cameras, and supports raw formats beyond YUYV (UYVY, NV12/NV21, YU12/YV12, RGB/BGR, GREY). The error names each device and the formats it offers; an MJPEG-only camera is not supported |
 | *Apply sounds* says a file is missing | the MP3 must be named exactly `join.mp3`/`leave.mp3`/`afk.mp3` in the folder the Profile page prints, and edited files need another *Apply* |
 | a chat file card will not download | the message expired (24 h ephemeral, unless pinned) or the server's disk is full — the server log names the missing id |

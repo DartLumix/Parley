@@ -1,9 +1,12 @@
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../app_log.dart';
 import '../notifications.dart';
 import '../rust/api/settings.dart' as settings_api;
+import '../shortcuts.dart';
+import '../tray.dart';
 import '../theme.dart';
 import 'report_section.dart';
 import 'update_section.dart';
@@ -61,6 +64,7 @@ class _SettingsPageState extends State<SettingsPage> {
       _loadAudioDevices();
   bool _saving = false;
   String? _error;
+  String? _shortcutError;
 
   Future<settings_api.AudioDevices> _loadAudioDevices() async {
     return (widget.loadAudioDevices ?? settings_api.audioDevices)();
@@ -393,6 +397,33 @@ class _SettingsPageState extends State<SettingsPage> {
               },
             ),
           ],
+          if (traySupported) ...[
+            const SizedBox(height: 16),
+            _section(theme, 'System tray'),
+            SwitchListTile(
+              key: const Key('system-tray-switch'),
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Tray control dashboard'),
+              subtitle: const Text(
+                'Keep a tray icon with quick controls for mute, deafen, '
+                'AFK, screen and camera sharing, channel switching and '
+                'poking online people. Off by default.',
+              ),
+              value: s.systemTray,
+              onChanged: (v) => _update(_copy(systemTray: v)),
+            ),
+          ],
+          if (shortcutsSupported) ...[
+            const SizedBox(height: 16),
+            _section(theme, 'Keyboard shortcuts'),
+            const Text(
+              'Global shortcuts work while Parley is open, even when its '
+              'window is not focused. Click Set shortcut, then press a key '
+              'combination (Esc cancels). Empty by default.',
+              style: TextStyle(color: Colors.white54, fontSize: 12),
+            ),
+            ..._shortcutRows(),
+          ],
           const SizedBox(height: 16),
           _section(theme, 'Account'),
           ListTile(
@@ -453,6 +484,129 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  static const Map<String, String> _shortcutActionByField = {
+    'shortcutToggleMute': shortcutToggleMute,
+    'shortcutToggleDeafen': shortcutToggleDeafen,
+    'shortcutToggleAfk': shortcutToggleAfk,
+    'shortcutCloseStream': shortcutCloseStream,
+  };
+
+  static const Map<String, String> _shortcutDescriptions = {
+    'shortcutToggleMute': 'Mute or unmute your microphone.',
+    'shortcutToggleDeafen': 'Deafen or undeafen your microphone and sound.',
+    'shortcutToggleAfk': 'Enter AFK (muted, Away note) or come back.',
+    'shortcutCloseStream': 'Stop your own outgoing screen or camera stream.',
+  };
+
+  String _shortcutValue(String field) => switch (field) {
+    'shortcutToggleMute' => _settings.shortcutToggleMute,
+    'shortcutToggleDeafen' => _settings.shortcutToggleDeafen,
+    'shortcutToggleAfk' => _settings.shortcutToggleAfk,
+    'shortcutCloseStream' => _settings.shortcutCloseStream,
+    _ => '',
+  };
+
+  List<Widget> _shortcutRows() {
+    return [
+      for (final field in shortcutSettingFields)
+        Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      shortcutLabels[_shortcutActionByField[field]] ?? field,
+                      style: const TextStyle(fontSize: 14),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _shortcutDescriptions[field] ?? '',
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              ShortcutRecorderButton(
+                key: Key('shortcut-recorder-$field'),
+                value: _shortcutValue(field),
+                onRecorded: (combo) => _recordShortcut(field, combo),
+                onUnsupported: () {
+                  if (!mounted) return;
+                  setState(() {
+                    _shortcutError =
+                        'That key is not supported. Use a letter, digit, '
+                        'F1-F12, arrow or navigation key.';
+                  });
+                },
+                onClear: _shortcutValue(field).isEmpty
+                    ? null
+                    : () => _clearShortcut(field),
+              ),
+            ],
+          ),
+        ),
+      if (_shortcutError != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Text(
+            _shortcutError!,
+            key: const Key('shortcut-error'),
+            style: const TextStyle(color: Colors.amberAccent, fontSize: 12),
+          ),
+        ),
+    ];
+  }
+
+  Future<void> _recordShortcut(String field, String rawCombo) async {
+    final combo = normalizeShortcut(rawCombo);
+    final validation = shortcutValidationError(combo);
+    if (validation != null) {
+      if (mounted) setState(() => _shortcutError = validation);
+      return;
+    }
+    final action = _shortcutActionByField[field]!;
+    final others = <String, String>{};
+    for (final entry in _shortcutActionByField.entries) {
+      if (entry.value == action) continue;
+      others[entry.value] = _shortcutValue(entry.key);
+    }
+    final conflict = shortcutConflict(combo, others);
+    if (conflict != null) {
+      if (mounted) {
+        setState(() {
+          _shortcutError =
+              '${formatShortcut(combo)} is already used by $conflict.';
+        });
+      }
+      return;
+    }
+    if (mounted) setState(() => _shortcutError = null);
+    await _update(_copyShortcut(field, combo));
+  }
+
+  Future<void> _clearShortcut(String field) async {
+    if (mounted) setState(() => _shortcutError = null);
+    await _update(_copyShortcut(field, ''));
+  }
+
+  settings_api.AppSettings _copyShortcut(String field, String value) {
+    return switch (field) {
+      'shortcutToggleMute' => _copy(shortcutToggleMute: value),
+      'shortcutToggleDeafen' => _copy(shortcutToggleDeafen: value),
+      'shortcutToggleAfk' => _copy(shortcutToggleAfk: value),
+      'shortcutCloseStream' => _copy(shortcutCloseStream: value),
+      _ => _settings,
+    };
+  }
+
   /// A copy with one field changed — `AppSettings` is immutable generated
   /// glue, deliberately: the saved file and the UI can never drift by
   /// aliasing the same object.
@@ -471,6 +625,11 @@ class _SettingsPageState extends State<SettingsPage> {
     bool? chatNotifications,
     int? autoDownloadMaxMb,
     String? autoDownloadDir,
+    bool? systemTray,
+    String? shortcutToggleMute,
+    String? shortcutToggleDeafen,
+    String? shortcutToggleAfk,
+    String? shortcutCloseStream,
   }) {
     final s = _settings;
     return settings_api.AppSettings(
@@ -489,6 +648,11 @@ class _SettingsPageState extends State<SettingsPage> {
       chatNotifications: chatNotifications ?? s.chatNotifications,
       autoDownloadMaxMb: autoDownloadMaxMb ?? s.autoDownloadMaxMb,
       autoDownloadDir: autoDownloadDir ?? s.autoDownloadDir,
+      systemTray: systemTray ?? s.systemTray,
+      shortcutToggleMute: shortcutToggleMute ?? s.shortcutToggleMute,
+      shortcutToggleDeafen: shortcutToggleDeafen ?? s.shortcutToggleDeafen,
+      shortcutToggleAfk: shortcutToggleAfk ?? s.shortcutToggleAfk,
+      shortcutCloseStream: shortcutCloseStream ?? s.shortcutCloseStream,
     );
   }
 
@@ -694,6 +858,116 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+
+/// A button that records one key combination. Clicking it waits for the
+/// next non-modifier key press; Esc cancels. Validation and overlap checks
+/// run in the parent's onRecorded callback.
+class ShortcutRecorderButton extends StatefulWidget {
+  const ShortcutRecorderButton({
+    super.key,
+    required this.value,
+    required this.onRecorded,
+    this.onUnsupported,
+    this.onClear,
+  });
+
+  final String value;
+  final ValueChanged<String> onRecorded;
+  final VoidCallback? onUnsupported;
+  final VoidCallback? onClear;
+
+  @override
+  State<ShortcutRecorderButton> createState() => _ShortcutRecorderButtonState();
+}
+
+class _ShortcutRecorderButtonState extends State<ShortcutRecorderButton> {
+  final FocusNode _focus = FocusNode(debugLabel: 'shortcut-recorder');
+  bool _listening = false;
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _begin() {
+    setState(() => _listening = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  void _stop() {
+    if (_listening && mounted) setState(() => _listening = false);
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (!_listening) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent) return KeyEventResult.handled;
+    if (event.logicalKey == LogicalKeyboardKey.escape) {
+      _stop();
+      return KeyEventResult.handled;
+    }
+    if (isModifierKey(event.logicalKey)) {
+      // Keep listening while the user holds the modifiers.
+      return KeyEventResult.handled;
+    }
+    final combo = shortcutComboFromEvent(event);
+    _stop();
+    if (combo == null) {
+      widget.onUnsupported?.call();
+    } else {
+      widget.onRecorded(combo);
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final label = _listening
+        ? 'Press keys\u2026 (Esc)'
+        : widget.value.isEmpty
+        ? 'Set shortcut'
+        : formatShortcut(widget.value);
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Focus(
+          focusNode: _focus,
+          onKeyEvent: _onKey,
+          onFocusChange: (hasFocus) {
+            if (!hasFocus && _listening) _stop();
+          },
+          child: OutlinedButton.icon(
+            key: const Key('shortcut-set-button'),
+            onPressed: _listening ? _stop : _begin,
+            icon: Icon(
+              _listening ? Icons.keyboard : Icons.keyboard_outlined,
+              size: 16,
+            ),
+            label: Text(label),
+            style: OutlinedButton.styleFrom(
+              foregroundColor: _listening ? Colors.amberAccent : null,
+              side: _listening
+                  ? const BorderSide(color: Colors.amberAccent)
+                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            ),
+          ),
+        ),
+        if (widget.onClear != null)
+          IconButton(
+            key: const Key('shortcut-clear-button'),
+            tooltip: 'Clear shortcut',
+            icon: const Icon(Icons.close, size: 16),
+            visualDensity: VisualDensity.compact,
+            onPressed: widget.onClear,
+          ),
+      ],
     );
   }
 }

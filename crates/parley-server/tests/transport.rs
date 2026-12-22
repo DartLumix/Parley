@@ -2591,7 +2591,7 @@ async fn profile_update_checks_password_and_serves_avatars() {
         other => panic!("expected a profile refusal, got {other:?}"),
     }
 
-    let avatar = vec![0x89, b'P', b'N', b'G', 1, 2, 3];
+    let avatar = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
     send_client_msg(
         &mut tx,
         ClientBody::UpdateProfile(UpdateProfile {
