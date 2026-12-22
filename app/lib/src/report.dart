@@ -214,38 +214,6 @@ Created from Parley's Report a problem page.
   });
 }
 
-/// Open a URL in the platform's browser without adding a URL-launcher
-/// dependency. Returns false when no opener is available.
-Future<bool> openExternalUrl(Uri url) async {
-  try {
-    final Process process;
-    if (Platform.isWindows) {
-      process = await Process.start('cmd', ['/c', 'start', '', url.toString()]);
-    } else if (Platform.isMacOS) {
-      process = await Process.start('open', [url.toString()]);
-    } else if (Platform.isAndroid) {
-      process = await Process.start('am', [
-        'start',
-        '-a',
-        'android.intent.action.VIEW',
-        '-d',
-        url.toString(),
-      ]);
-    } else {
-      process = await Process.start('xdg-open', [url.toString()]);
-    }
-    // Do not wait for a browser to exit; just detect an immediate failure.
-    final code = await process.exitCode.timeout(
-      const Duration(seconds: 2),
-      onTimeout: () => 0,
-    );
-    return code == 0;
-  } on Object catch (e) {
-    AppLog.write('report', 'could not open $url: $e');
-    return false;
-  }
-}
-
 /// Collect the build, machine, desktop and audio/video driver details the
 /// report needs. Commands are best-effort and bounded; a missing tool is
 /// written as unavailable.

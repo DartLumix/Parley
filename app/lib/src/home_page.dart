@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -15,8 +16,10 @@ import 'rust/api/soundboard.dart' as soundboard_api;
 import 'rust/api/video.dart' as video_api;
 import 'notifications.dart';
 import 'platform/android_platform.dart';
+import 'platform/external_open.dart';
 import 'theme.dart';
 import 'update/notes.dart' as notes;
+import 'widgets/attachment_viewer.dart';
 import 'widgets/fullscreen_share.dart';
 import 'widgets/login_view.dart';
 import 'widgets/manage_page.dart';
@@ -81,6 +84,13 @@ String fileSizeLabel(int bytes) {
   }
   final gb = mb / 1024;
   return gb < 10 ? '${gb.toStringAsFixed(1)} GB' : '${gb.round()} GB';
+}
+
+/// Whether an attachment is strictly under the saved auto-download limit.
+/// Zero turns auto-download off; an empty file is never fetched.
+bool attachmentUnderAutoDownloadLimit(int maxMb, BigInt size) {
+  if (maxMb <= 0 || size <= BigInt.zero) return false;
+  return size < BigInt.from(maxMb) * BigInt.from(1024 * 1024);
 }
 
 /// The clamp bounds for the left column (channels + rosters).
@@ -187,6 +197,12 @@ class _HomePageState extends State<HomePage> {
   final List<PresenceEntry> _presence = [];
   final Map<int, String> _usernames = {}; // user_id → username
   final List<ChatEntry> _chat = [];
+  // Local copies of chat attachments by server file id: filled by the
+  // auto-download threshold on arrival and by a press to view. A file in
+  // `_attachmentRequests` is being fetched (the chip shows a spinner).
+  final Map<BigInt, String> _attachmentPaths = {};
+  final Map<BigInt, Future<String?>> _attachmentRequests = {};
+  final Set<BigInt> _attachmentOpening = {};
   BigInt? _joinedChannelId;
   // Voice membership (who is in which channel): the snapshot at connect
   // plus every join/leave broadcast since.
@@ -236,10 +252,7 @@ class _HomePageState extends State<HomePage> {
     keys: {},
   ));
   void _publishShareAudioState() {
-    _shareAudioState.value = (
-      audio: _shareAudioOn,
-      keys: {..._shareAudioKeys},
-    );
+    _shareAudioState.value = (audio: _shareAudioOn, keys: {..._shareAudioKeys});
   }
 
   // Every app key seen when the share started (or since): only a key
@@ -274,6 +287,8 @@ class _HomePageState extends State<HomePage> {
     micAutogain: false,
     micAutogainTargetDb: -18,
     pokeNotifications: false,
+    autoDownloadMaxMb: 0,
+    autoDownloadDir: '',
   );
   // The sharer's own preview texture (Rust creates it once per process).
   video_api.SharePreview? _preview;
@@ -671,6 +686,9 @@ class _HomePageState extends State<HomePage> {
       _channels.clear();
       _presence.clear();
       _chat.clear();
+      _attachmentPaths.clear();
+      _attachmentRequests.clear();
+      _attachmentOpening.clear();
       _usernames.clear();
       _videos.clear();
       _voiceChannel.clear();
@@ -962,6 +980,9 @@ class _HomePageState extends State<HomePage> {
       _channels.clear();
       _presence.clear();
       _chat.clear();
+      _attachmentPaths.clear();
+      _attachmentRequests.clear();
+      _attachmentOpening.clear();
       _usernames.clear();
       _videos.clear();
       _voiceChannel.clear();
@@ -1282,6 +1303,9 @@ class _HomePageState extends State<HomePage> {
         _screenShareSupported = canShare;
         _cameraShareSupported = canCamera;
       });
+      // The threshold may have just been turned on (first load or after
+      // returning from Settings): fetch anything already in the chat.
+      _autoDownloadAttachments(_chat);
     } catch (e) {
       debugPrint('settings: load failed: $e');
     }
@@ -1476,6 +1500,8 @@ class _HomePageState extends State<HomePage> {
         micAutogain: _settings.micAutogain,
         micAutogainTargetDb: _settings.micAutogainTargetDb,
         pokeNotifications: _settings.pokeNotifications,
+        autoDownloadMaxMb: _settings.autoDownloadMaxMb,
+        autoDownloadDir: _settings.autoDownloadDir,
       ),
     );
     if (on && _preview == null && _sharing) await _loadPreview();
@@ -1548,6 +1574,8 @@ class _HomePageState extends State<HomePage> {
             micAutogain: _settings.micAutogain,
             micAutogainTargetDb: _settings.micAutogainTargetDb,
             pokeNotifications: _settings.pokeNotifications,
+            autoDownloadMaxMb: _settings.autoDownloadMaxMb,
+            autoDownloadDir: _settings.autoDownloadDir,
           ),
         ),
       );
@@ -1762,9 +1790,7 @@ class _HomePageState extends State<HomePage> {
       try {
         players = await listShareAudioPlayers();
       } catch (_) {}
-      if (!mounted ||
-          _session?.sessionId != session.sessionId ||
-          !_sharing) {
+      if (!mounted || _session?.sessionId != session.sessionId || !_sharing) {
         return;
       }
       final camera = _shareIsCamera;
@@ -1781,17 +1807,18 @@ class _HomePageState extends State<HomePage> {
         players: players,
         audioSupported: !AndroidPlatform.supported && !camera,
         audioState: _shareAudioState,
-        onChanged: ({
-          required int height,
-          required int fps,
-          required bool audio,
-          required List<String> audioPlayers,
-        }) => _applyShareSettings(
-          height: height,
-          fps: fps,
-          audio: audio,
-          keys: audioPlayers,
-        ),
+        onChanged:
+            ({
+              required int height,
+              required int fps,
+              required bool audio,
+              required List<String> audioPlayers,
+            }) => _applyShareSettings(
+              height: height,
+              fps: fps,
+              audio: audio,
+              keys: audioPlayers,
+            ),
         onStop: () => unawaited(_stopShare()),
       );
     } finally {
@@ -1840,13 +1867,13 @@ class _HomePageState extends State<HomePage> {
   void _ingestChat(Iterable<ChatEntry> rows, {required bool prepend}) {
     final clean = rows.where((m) => !_isHarnessNoise(m.text)).toList();
     if (clean.isEmpty) return;
+    final fresh = <ChatEntry>[];
     setState(() {
       // A pin flip arrives as a ChatMessage with an existing id: replace
       // that row in place instead of appending a duplicate.
       final indexById = {
         for (var i = 0; i < _chat.length; i++) _chat[i].messageId: i,
       };
-      final fresh = <ChatEntry>[];
       final seen = <BigInt>{};
       for (final m in clean) {
         final at = indexById[m.messageId];
@@ -1863,6 +1890,7 @@ class _HomePageState extends State<HomePage> {
         _chat.addAll(fresh);
       }
     });
+    if (fresh.isNotEmpty) _autoDownloadAttachments(fresh);
   }
 
   Future<void> _togglePin(ChatEntry message) async {
@@ -2294,7 +2322,12 @@ class _HomePageState extends State<HomePage> {
     if (_afkStatus != null) await _exitAfk();
     await leaveVoice(sessionId: _session!.sessionId);
     if (AndroidPlatform.supported) await AndroidPlatform.stopVoiceService();
-    setState(() => _chat.clear());
+    setState(() {
+      _chat.clear();
+      _attachmentPaths.clear();
+      _attachmentRequests.clear();
+      _attachmentOpening.clear();
+    });
   }
 
   /// A personal join/leave cue when the user uploaded one, the default
@@ -2334,45 +2367,283 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// One chat attachment row: name, size, and a click to save it. The
-  /// bytes are still on the server — the click is the download.
+  /// One chat attachment row. Auto-downloaded images show a thumbnail;
+  /// pressing the card views the file (in-app for images, the system app
+  /// for videos and other types) and downloads it first if needed. The
+  /// small trailing button still asks where to save a copy.
   Widget _attachmentChip(ChatEntry m) {
+    final id = m.attachmentId;
+    final stored = _attachmentPaths[id];
+    final local = stored != null && File(stored).existsSync() ? stored : null;
+    final loading = _attachmentRequests.containsKey(id);
+    final image = isImageAttachment(m.attachmentMime, m.attachmentName);
+    final video = isVideoAttachment(m.attachmentMime, m.attachmentName);
     return Padding(
       padding: const EdgeInsets.only(top: 4),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(6),
-        onTap: () => unawaited(_downloadAttachment(m)),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-          decoration: BoxDecoration(
-            color: barSurface,
-            borderRadius: BorderRadius.circular(6),
-            border: Border.all(color: Colors.white12),
-          ),
-          child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (image && local != null) ...[
+            _attachmentThumbnail(m, local),
+            const SizedBox(height: 4),
+          ],
+          Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Icon(Icons.attach_file, size: 14, color: accentSoft),
-              const SizedBox(width: 5),
               Flexible(
-                child: Text(
-                  m.attachmentName,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => unawaited(_openAttachment(m)),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: barSurface,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (loading)
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else
+                          Icon(
+                            local != null
+                                ? (image
+                                      ? Icons.image_outlined
+                                      : video
+                                      ? Icons.movie_outlined
+                                      : Icons.insert_drive_file_outlined)
+                                : Icons.attach_file,
+                            size: 14,
+                            color: accentSoft,
+                          ),
+                        const SizedBox(width: 5),
+                        Flexible(
+                          child: Text(
+                            m.attachmentName,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          fileSizeLabel(m.attachmentSize.toInt()),
+                          style: const TextStyle(
+                            color: Colors.white38,
+                            fontSize: 11,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Icon(
+                          local != null && !loading
+                              ? (image ? Icons.open_in_full : Icons.open_in_new)
+                              : Icons.visibility_outlined,
+                          size: 14,
+                          color: Colors.white54,
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(width: 6),
-              Text(
-                fileSizeLabel(m.attachmentSize.toInt()),
-                style: const TextStyle(color: Colors.white38, fontSize: 11),
+              const SizedBox(width: 4),
+              Tooltip(
+                message: 'Save a copy…',
+                child: InkWell(
+                  key: ValueKey('save-attachment-${m.attachmentId}'),
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: () => unawaited(_downloadAttachment(m)),
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: barSurface,
+                      borderRadius: BorderRadius.circular(6),
+                      border: Border.all(color: Colors.white12),
+                    ),
+                    child: const Icon(
+                      Icons.download,
+                      size: 14,
+                      color: Colors.white54,
+                    ),
+                  ),
+                ),
               ),
-              const SizedBox(width: 6),
-              const Icon(Icons.download, size: 14, color: Colors.white54),
             ],
           ),
-        ),
+        ],
       ),
     );
+  }
+
+  Widget _attachmentThumbnail(ChatEntry m, String path) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = math.min(260.0, math.max(80.0, constraints.maxWidth));
+        return InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: () => unawaited(_openAttachment(m)),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Container(
+              width: width,
+              height: 160,
+              color: Colors.black,
+              alignment: Alignment.center,
+              child: Image.file(
+                File(path),
+                fit: BoxFit.contain,
+                errorBuilder: (_, _, _) => const Icon(
+                  Icons.broken_image_outlined,
+                  color: Colors.white38,
+                  size: 32,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// Make an attachment available on disk. `auto` is the arrival path and
+  /// lets the Rust side apply the saved threshold; pressing passes false
+  /// to fetch it whatever the size. Concurrent callers share one request.
+  Future<String?> _ensureAttachment(ChatEntry m, {required bool auto}) async {
+    final session = _session;
+    if (session == null || m.attachmentId == BigInt.zero) return null;
+    final id = m.attachmentId;
+    final stored = _attachmentPaths[id];
+    if (stored != null) {
+      if (File(stored).existsSync()) return stored;
+      _attachmentPaths.remove(id);
+    }
+    final pending = _attachmentRequests[id];
+    if (pending != null) {
+      final path = await pending;
+      if (path != null) return path;
+      if (auto) return null;
+    }
+    if (!mounted || _session?.sessionId != session.sessionId) return null;
+    final future = _fetchAttachment(m, session.sessionId, auto);
+    _attachmentRequests[id] = future;
+    if (mounted) setState(() {});
+    try {
+      final path = await future;
+      if (path != null && mounted && _session?.sessionId == session.sessionId) {
+        setState(() => _attachmentPaths[id] = path);
+      }
+      return path;
+    } finally {
+      if (identical(_attachmentRequests[id], future)) {
+        _attachmentRequests.remove(id);
+        if (mounted) setState(() {});
+      }
+    }
+  }
+
+  Future<String?> _fetchAttachment(
+    ChatEntry m,
+    int sessionId,
+    bool auto,
+  ) async {
+    try {
+      return await blob_api.fetchChatFile(
+        sessionId: sessionId,
+        fileId: m.attachmentId,
+        fileName: m.attachmentName,
+        size: m.attachmentSize,
+        auto: auto,
+      );
+    } catch (e) {
+      debugPrint(
+        'attachment ${auto ? 'auto-download' : 'download'} '
+        '${m.attachmentName}: $e',
+      );
+      if (!auto && mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('Download failed: $e')));
+      }
+      return null;
+    }
+  }
+
+  void _autoDownloadAttachments(Iterable<ChatEntry> rows) {
+    if (_session == null) return;
+    for (final m in rows) {
+      if (m.attachmentId == BigInt.zero) continue;
+      if (!attachmentUnderAutoDownloadLimit(
+        _settings.autoDownloadMaxMb,
+        m.attachmentSize,
+      )) {
+        continue;
+      }
+      if (_attachmentPaths.containsKey(m.attachmentId)) continue;
+      unawaited(_ensureAttachment(m, auto: true));
+    }
+  }
+
+  Future<void> _openAttachment(ChatEntry m) async {
+    final id = m.attachmentId;
+    if (!_attachmentOpening.add(id)) return;
+    try {
+      final path = await _ensureAttachment(m, auto: false);
+      if (path == null || !mounted) return;
+      if (isImageAttachment(m.attachmentMime, m.attachmentName)) {
+        await showAttachmentViewer(
+          context,
+          name: m.attachmentName,
+          mime: m.attachmentMime,
+          sizeLabel: fileSizeLabel(m.attachmentSize.toInt()),
+          path: path,
+          onSaveCopy: () => _saveAttachmentCopy(m, path),
+          onOpenExternal: () => _openAttachmentExternally(m, path),
+        );
+      } else {
+        await _openAttachmentExternally(m, path);
+      }
+    } finally {
+      _attachmentOpening.remove(id);
+    }
+  }
+
+  Future<void> _openAttachmentExternally(ChatEntry m, String path) async {
+    final opened = await openExternalFile(path, mime: m.attachmentMime);
+    if (opened || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Saved to $path — no app could open ${m.attachmentName}'),
+      ),
+    );
+  }
+
+  Future<void> _saveAttachmentCopy(ChatEntry m, String cachedPath) async {
+    final location = await getSaveLocation(suggestedName: m.attachmentName);
+    if (location == null || !mounted) return;
+    try {
+      await File(cachedPath).copy(location.path);
+      if (!mounted) return;
+      setState(() => _status = 'saved ${m.attachmentName}');
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Saved ${m.attachmentName} '
+            '(${fileSizeLabel(m.attachmentSize.toInt())})',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Save failed: $e')));
+    }
   }
 
   Future<void> _downloadAttachment(ChatEntry m) async {

@@ -95,6 +95,17 @@ class AndroidPlatform {
     if (!supported) return false;
     return await _channel.invokeMethod<bool>('hasCamera') ?? false;
   }
+
+  /// Open a local file in whichever app handles its MIME type. The activity
+  /// wraps it in a FileProvider content URI so the receiver can read it.
+  static Future<bool> openFile(String path, {String mime = ''}) async {
+    if (!supported) return false;
+    return await _channel.invokeMethod<bool>('openFile', {
+          'path': path,
+          'mime': mime,
+        }) ??
+        false;
+  }
 }
 
 class AndroidPaths {

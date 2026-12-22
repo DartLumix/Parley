@@ -7,7 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `guess_mime`, `open_blob`
+// These functions are ignored because they are not marked as `pub`: `candidate_name`, `choose_attachment_path`, `download_to_new_file`, `guess_mime`, `open_blob`, `safe_file_name`, `split_extension`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `AttachmentPath`
 
 /// Upload one file into a channel's chat. `caption` may be empty.
 /// Returns the new attachment id as a string (Dart keeps it for display;
@@ -34,4 +35,27 @@ Future<BigInt> downloadChatFile({
   sessionId: sessionId,
   fileId: fileId,
   path: path,
+);
+
+/// Make one chat attachment available locally for viewing.
+///
+/// With `auto` true (called when a chat row arrives), the saved
+/// auto-download threshold decides: files strictly under it are fetched
+/// into the download folder (the Parley folder by default). With `auto`
+/// false (the user pressed the attachment), the file is fetched whatever
+/// its size. Both paths reuse an existing complete copy and never
+/// overwrite a different file with the same name. Returns the local path,
+/// or `None` when `auto` skipped the file.
+Future<String?> fetchChatFile({
+  required int sessionId,
+  required BigInt fileId,
+  required String fileName,
+  required BigInt size,
+  required bool auto,
+}) => RustLib.instance.api.crateApiBlobFetchChatFile(
+  sessionId: sessionId,
+  fileId: fileId,
+  fileName: fileName,
+  size: size,
+  auto: auto,
 );

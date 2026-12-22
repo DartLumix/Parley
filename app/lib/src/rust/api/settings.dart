@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `audio_prefs`, `config_dir`, `echo_cancel`, `echo_level`, `install`, `noise_level`, `read_at`, `read`, `settings_path`, `show_share_preview`, `write`
+// These functions are ignored because they are not marked as `pub`: `attachment_download_dir`, `audio_prefs`, `config_dir`, `echo_cancel`, `echo_level`, `install`, `noise_level`, `read_at`, `read`, `settings_path`, `should_auto_download`, `show_share_preview`, `under_auto_download_limit`, `write`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `AudioPrefs`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `fmt`
 
@@ -78,6 +78,14 @@ class AppSettings {
   /// show it; a build without a notification backend simply ignores it.
   final bool pokeNotifications;
 
+  /// Auto-download incoming chat attachments smaller than this, in MB.
+  /// 0 turns auto-download off (the default); the comparison is strict.
+  final int autoDownloadMaxMb;
+
+  /// Folder auto-downloaded attachments are saved in. Empty means the
+  /// Parley folder itself (the directory that holds `settings.toml`).
+  final String autoDownloadDir;
+
   const AppSettings({
     required this.hwEncode,
     required this.showSharePreview,
@@ -91,6 +99,8 @@ class AppSettings {
     required this.micAutogain,
     required this.micAutogainTargetDb,
     required this.pokeNotifications,
+    required this.autoDownloadMaxMb,
+    required this.autoDownloadDir,
   });
 
   static Future<AppSettings> default_() =>
@@ -109,7 +119,9 @@ class AppSettings {
       outputDevice.hashCode ^
       micAutogain.hashCode ^
       micAutogainTargetDb.hashCode ^
-      pokeNotifications.hashCode;
+      pokeNotifications.hashCode ^
+      autoDownloadMaxMb.hashCode ^
+      autoDownloadDir.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -127,7 +139,9 @@ class AppSettings {
           outputDevice == other.outputDevice &&
           micAutogain == other.micAutogain &&
           micAutogainTargetDb == other.micAutogainTargetDb &&
-          pokeNotifications == other.pokeNotifications;
+          pokeNotifications == other.pokeNotifications &&
+          autoDownloadMaxMb == other.autoDownloadMaxMb &&
+          autoDownloadDir == other.autoDownloadDir;
 }
 
 /// The device names the settings page offers. Plain strings because they

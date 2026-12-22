@@ -135,6 +135,14 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
 
+                "openFile" -> {
+                    openFile(
+                        call.argument<String>("path"),
+                        call.argument<String>("mime"),
+                        result,
+                    )
+                }
+
                 else -> result.notImplemented()
             }
         }
@@ -245,6 +253,36 @@ class MainActivity : FlutterActivity() {
             result.success(true)
         } catch (e: Exception) {
             result.error("install", e.message ?: "could not open the installer", null)
+        }
+    }
+
+    /**
+     * Hand a downloaded chat attachment to the app that handles its type.
+     * FileProvider turns the private path into a content URI the receiver
+     * can read with the grant flag; plain file:// URIs are refused on
+     * Android 7+.
+     */
+    private fun openFile(path: String?, mime: String?, result: MethodChannel.Result) {
+        if (path.isNullOrBlank()) {
+            result.error("bad-argument", "File path is missing", null)
+            return
+        }
+        val file = File(path)
+        if (!file.isFile) {
+            result.error("missing", "The file no longer exists", null)
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime?.takeIf { it.isNotBlank() } ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            result.success(true)
+        } catch (e: Exception) {
+            result.error("open", e.message ?: "No app can open this file", null)
         }
     }
 

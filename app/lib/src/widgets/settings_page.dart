@@ -1,5 +1,7 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
+import '../app_log.dart';
 import '../notifications.dart';
 import '../rust/api/settings.dart' as settings_api;
 import '../theme.dart';
@@ -23,6 +25,7 @@ class SettingsPage extends StatefulWidget {
     this.onSignOut,
     this.onSave,
     this.loadAudioDevices,
+    this.pickDirectory,
   });
 
   final settings_api.AppSettings settings;
@@ -43,6 +46,10 @@ class SettingsPage extends StatefulWidget {
   /// Enumerates the host's devices. Injected in tests, where there is no
   /// native bridge; a failure still leaves the default options usable.
   final Future<settings_api.AudioDevices> Function()? loadAudioDevices;
+
+  /// Picks the auto-download folder. Injected in tests; defaults to the
+  /// platform directory picker.
+  final Future<String?> Function()? pickDirectory;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -77,6 +84,22 @@ class _SettingsPageState extends State<SettingsPage> {
     } finally {
       if (mounted) setState(() => _saving = false);
     }
+  }
+
+  Future<void> _chooseDownloadFolder() async {
+    String? picked;
+    try {
+      picked =
+          await (widget.pickDirectory ??
+              () => getDirectoryPath(confirmButtonText: 'Choose folder'))();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = 'Could not open the folder picker: $e');
+      }
+      return;
+    }
+    if (picked == null || picked.trim().isEmpty) return;
+    await _update(_copy(autoDownloadDir: picked.trim()));
   }
 
   @override
@@ -127,6 +150,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
           const SizedBox(height: 8),
           _dropdown<int>(
+            dropdownKey: const Key('share-height-dropdown'),
             label: 'Share resolution',
             caption:
                 'A cap for the next share — the capture is scaled down, '
@@ -142,6 +166,7 @@ class _SettingsPageState extends State<SettingsPage> {
             onChanged: (v) => _update(_copy(shareHeight: v)),
           ),
           _dropdown<int>(
+            dropdownKey: const Key('share-fps-dropdown'),
             label: 'Share frame rate',
             caption:
                 'Capped further by what this machine can encode. Source '
@@ -298,6 +323,20 @@ class _SettingsPageState extends State<SettingsPage> {
                 ],
               ),
             ),
+          const SizedBox(height: 16),
+          _section(theme, 'Chat files'),
+          _dropdown<int>(
+            dropdownKey: const Key('auto-download-threshold'),
+            label: 'Auto-download files under',
+            caption:
+                'Incoming chat attachments smaller than this are fetched '
+                'automatically so images and videos open with one press. Off '
+                'by default.',
+            value: s.autoDownloadMaxMb,
+            items: _thresholdItems(s.autoDownloadMaxMb),
+            onChanged: (v) => _update(_copy(autoDownloadMaxMb: v)),
+          ),
+          _downloadFolder(),
           if (systemNotificationsSupported) ...[
             const SizedBox(height: 16),
             _section(theme, 'Notifications'),
@@ -389,6 +428,8 @@ class _SettingsPageState extends State<SettingsPage> {
     bool? micAutogain,
     int? micAutogainTargetDb,
     bool? pokeNotifications,
+    int? autoDownloadMaxMb,
+    String? autoDownloadDir,
   }) {
     final s = _settings;
     return settings_api.AppSettings(
@@ -404,6 +445,79 @@ class _SettingsPageState extends State<SettingsPage> {
       micAutogain: micAutogain ?? s.micAutogain,
       micAutogainTargetDb: micAutogainTargetDb ?? s.micAutogainTargetDb,
       pokeNotifications: pokeNotifications ?? s.pokeNotifications,
+      autoDownloadMaxMb: autoDownloadMaxMb ?? s.autoDownloadMaxMb,
+      autoDownloadDir: autoDownloadDir ?? s.autoDownloadDir,
+    );
+  }
+
+  List<(int, String)> _thresholdItems(int selected) {
+    final items = <(int, String)>[
+      (0, 'Off'),
+      (1, '1 MB'),
+      (5, '5 MB'),
+      (10, '10 MB'),
+      (25, '25 MB'),
+      (50, '50 MB'),
+      (100, '100 MB'),
+    ];
+    if (!items.any((item) => item.$1 == selected)) {
+      items.add((selected, '$selected MB'));
+    }
+    items.sort((a, b) => a.$1.compareTo(b.$1));
+    return items;
+  }
+
+  Widget _downloadFolder() {
+    final custom = _settings.autoDownloadDir.trim();
+    final resolved = custom.isEmpty ? appDataDir().path : custom;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2, bottom: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Download folder', style: TextStyle(fontSize: 14)),
+          const SizedBox(height: 2),
+          const Text(
+            'Where auto-downloaded attachments are saved. The default is '
+            'the Parley folder itself; choose another folder to keep them '
+            'somewhere else.',
+            style: TextStyle(color: Colors.white38, fontSize: 11),
+          ),
+          const SizedBox(height: 6),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: barSurface,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Text(
+              resolved,
+              style: const TextStyle(fontSize: 12, fontFamily: 'monospace'),
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              OutlinedButton.icon(
+                key: const Key('download-folder-choose'),
+                onPressed: _chooseDownloadFolder,
+                icon: const Icon(Icons.folder_open, size: 16),
+                label: const Text('Choose folder…'),
+              ),
+              if (custom.isNotEmpty)
+                TextButton(
+                  key: const Key('download-folder-reset'),
+                  onPressed: () => _update(_copy(autoDownloadDir: '')),
+                  child: const Text('Use Parley folder'),
+                ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 
@@ -499,6 +613,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _dropdown<T>({
+    Key? dropdownKey,
     required String label,
     required String caption,
     required T value,
@@ -524,6 +639,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
           const SizedBox(width: 16),
           DropdownButton<T>(
+            key: dropdownKey,
             value: value,
             underline: const SizedBox.shrink(),
             onChanged: (v) {

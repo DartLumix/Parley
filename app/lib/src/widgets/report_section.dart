@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../app_log.dart';
+import '../platform/external_open.dart';
 import '../report.dart';
 import '../version.dart';
 

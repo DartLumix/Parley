@@ -64,6 +64,12 @@ pub struct AppSettings {
     /// system banner is the louder option. The Shell side decides how to
     /// show it; a build without a notification backend simply ignores it.
     pub poke_notifications: bool,
+    /// Auto-download incoming chat attachments smaller than this, in MB.
+    /// 0 turns auto-download off (the default); the comparison is strict.
+    pub auto_download_max_mb: u32,
+    /// Folder auto-downloaded attachments are saved in. Empty means the
+    /// Parley folder itself (the directory that holds `settings.toml`).
+    pub auto_download_dir: String,
 }
 
 impl Default for AppSettings {
@@ -102,6 +108,8 @@ impl Default for AppSettings {
             mic_autogain: false,
             mic_autogain_target_db: -18,
             poke_notifications: false,
+            auto_download_max_mb: 0,
+            auto_download_dir: String::new(),
         }
     }
 }
@@ -154,6 +162,30 @@ pub(crate) fn audio_prefs() -> AudioPrefs {
         output_device: named(&settings.output_device),
         mic_autogain: settings.mic_autogain,
         mic_autogain_target_db: settings.mic_autogain_target_db.clamp(-36, -6),
+    }
+}
+
+/// Whether a file of `size` bytes is strictly under a limit of `max_mb`
+/// megabytes. Zero disables auto-download and an empty file is never
+/// worth fetching.
+pub(crate) fn under_auto_download_limit(size: u64, max_mb: u32) -> bool {
+    max_mb > 0 && size > 0 && size < u64::from(max_mb) * 1024 * 1024
+}
+
+/// Whether an incoming attachment of `size` bytes should be fetched
+/// automatically under the saved threshold.
+pub(crate) fn should_auto_download(size: u64) -> bool {
+    under_auto_download_limit(size, CURRENT.read().unwrap().auto_download_max_mb)
+}
+
+/// Where auto-downloaded chat attachments go: the saved folder, or the
+/// Parley folder itself when none was chosen.
+pub(crate) fn attachment_download_dir() -> PathBuf {
+    let custom = CURRENT.read().unwrap().auto_download_dir.trim().to_string();
+    if custom.is_empty() {
+        config_dir().join("parley")
+    } else {
+        PathBuf::from(custom)
     }
 }
 
@@ -285,8 +317,22 @@ mod tests {
         assert!(!parsed.mic_autogain, "autogain stays opt-in");
         assert_eq!(parsed.mic_autogain_target_db, -18);
         assert!(!parsed.poke_notifications, "system pokes stay opt-in");
+        assert_eq!(parsed.auto_download_max_mb, 0, "auto-download starts off");
+        assert_eq!(parsed.auto_download_dir, "");
         assert_eq!(parsed.echo_level, AppSettings::default().echo_level);
         assert_eq!(parsed.noise_level, AppSettings::default().noise_level);
+    }
+
+    #[test]
+    fn auto_download_limit_is_strict_and_zero_is_off() {
+        assert!(!under_auto_download_limit(1024, 0));
+        assert!(!under_auto_download_limit(0, 5));
+        assert!(under_auto_download_limit(5 * 1024 * 1024 - 1, 5));
+        assert!(
+            !under_auto_download_limit(5 * 1024 * 1024, 5),
+            "the limit is under, not up to"
+        );
+        assert!(!under_auto_download_limit(6 * 1024 * 1024, 5));
     }
 
     #[test]
@@ -306,6 +352,8 @@ mod tests {
             mic_autogain: true,
             mic_autogain_target_db: -20,
             poke_notifications: true,
+            auto_download_max_mb: 5,
+            auto_download_dir: "/tmp/parley-attachments".to_string(),
         };
         write(&path, &settings).expect("write");
         assert_eq!(read_at(&path).expect("read"), settings);
@@ -342,9 +390,16 @@ mod tests {
             mic_autogain: true,
             mic_autogain_target_db: -22,
             poke_notifications: true,
+            auto_download_max_mb: 10,
+            auto_download_dir: "/tmp/parley-attachments-live".to_string(),
         };
         install(settings.clone());
         assert_eq!(load(), settings);
+        assert!(should_auto_download(1024));
+        assert_eq!(
+            attachment_download_dir(),
+            PathBuf::from("/tmp/parley-attachments-live")
+        );
         #[cfg(feature = "screen-capture")]
         assert!(!show_share_preview());
         #[cfg(feature = "audio-device")]

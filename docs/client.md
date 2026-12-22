@@ -186,7 +186,8 @@ same trust decision.
   actually sent, so a 60 fps request on a machine that encodes 47 says 47.
 - **Settings** — the gear in the app bar: video (hardware encoding,
   default share resolution and frame rate), audio (echo cancellation,
-  which applies to the next channel you join), notifications (the opt-in
+  which applies to the next channel you join), chat files (the
+  auto-download size threshold and folder), notifications (the opt-in
   desktop poke banner), account (the connected server and account, plus
   *Sign out*) and updates. Every control saves immediately to
   `~/.config/parley/settings.toml`; a preference that only takes effect at
@@ -228,9 +229,20 @@ same trust decision.
 **Chat files.** The paperclip next to the chat composer uploads the
 picked file into the joined channel (up to 100 MB). The message carries
 the name, size and type; the bytes stay on the server until a reader
-clicks the card, which asks where to save and streams the file over its
-own QUIC stream. Files live in the server's data volume under `files/`
-and disappear with their message when an ephemeral channel expires.
+presses the card, which streams the file over its own QUIC stream.
+Settings → *Chat files* sets the auto-download threshold: attachments
+strictly smaller than the chosen size are fetched as soon as the message
+arrives, into the download folder. That folder defaults to the Parley
+folder itself and can be changed with *Choose folder…*; auto-download is
+off by default. Pressing an attachment opens it — auto-downloaded images
+show a thumbnail in the chat and open in a zoomable viewer, while videos
+and other files open in the system's default app (downloading first if
+needed). The small download button on the card, and *Save a copy…* in the
+viewer, still ask where to save a copy. A complete existing copy is
+reused, and a different file with the same name is never overwritten (a
+suffixed name is used instead). Files live in the server's data volume
+under `files/` and disappear with their message when an ephemeral
+channel expires.
 
 **Personal sounds.** The Profile page has a *Soundboard* with a switch
 per event (join, leave, AFK). Put an MP3 named `join.mp3`, `leave.mp3` or

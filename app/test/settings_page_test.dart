@@ -22,6 +22,8 @@ void main() {
     micAutogain: false,
     micAutogainTargetDb: -18,
     pokeNotifications: false,
+    autoDownloadMaxMb: 0,
+    autoDownloadDir: '',
   );
 
   Future<AudioDevices> devices() async => const AudioDevices(
@@ -29,7 +31,11 @@ void main() {
     outputs: ['Headphones', 'Speakers'],
   );
 
-  Widget host(List<AppSettings> saved, {bool hw = true}) {
+  Widget host(
+    List<AppSettings> saved, {
+    bool hw = true,
+    Future<String?> Function()? pickDirectory,
+  }) {
     return MaterialApp(
       theme: buildParleyTheme(),
       home: SettingsPage(
@@ -39,6 +45,7 @@ void main() {
         user: 'elliot',
         onSave: (s) async => saved.add(s),
         loadAudioDevices: devices,
+        pickDirectory: pickDirectory,
       ),
     );
   }
@@ -72,21 +79,61 @@ void main() {
     await tester.pumpWidget(host(saved));
     await tester.pumpAndSettle();
 
-    // Open the resolution dropdown (the first one on the page).
-    await tester.tap(find.byType(DropdownButton<int>).first);
+    // Open the resolution and frame-rate dropdowns by key (new settings
+    // add more int dropdowns to the page).
+    await tester.tap(find.byKey(const Key('share-height-dropdown')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('720p').last);
     await tester.pumpAndSettle();
 
     expect(saved.last.shareHeight, 720);
 
-    await tester.tap(find.byType(DropdownButton<int>).last);
+    await tester.tap(find.byKey(const Key('share-fps-dropdown')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('30 fps').last);
     await tester.pumpAndSettle();
 
     expect(saved.last.shareFps, 30);
     expect(saved.last.shareHeight, 720, reason: 'the two choices compose');
+  });
+
+  testWidgets('auto-download threshold and folder persist', (tester) async {
+    final saved = <AppSettings>[];
+    await tester.pumpWidget(
+      host(saved, pickDirectory: () async => '/tmp/parley-picked'),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(
+      find.text('Auto-download files under'),
+      200,
+    );
+    await tester.tap(find.byKey(const Key('auto-download-threshold')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('5 MB').last);
+    await tester.pumpAndSettle();
+    expect(saved.last.autoDownloadMaxMb, 5);
+    expect(saved.last.autoDownloadDir, '');
+
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('download-folder-choose')),
+      200,
+    );
+    await tester.tap(find.byKey(const Key('download-folder-choose')));
+    await tester.pumpAndSettle();
+    expect(saved.last.autoDownloadDir, '/tmp/parley-picked');
+    expect(saved.last.autoDownloadMaxMb, 5, reason: 'the two compose');
+
+    // The custom folder is shown and can be reset to the Parley folder.
+    expect(find.text('/tmp/parley-picked'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const Key('download-folder-reset')),
+      200,
+    );
+    await tester.tap(find.byKey(const Key('download-folder-reset')));
+    await tester.pumpAndSettle();
+    expect(saved.last.autoDownloadDir, '');
+    expect(saved.last.autoDownloadMaxMb, 5);
   });
 
   testWidgets('the account section shows the live session and sign-out', (
