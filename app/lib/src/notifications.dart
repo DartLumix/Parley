@@ -1,12 +1,12 @@
-//! Desktop notifications: pokes and the new-audio-stream offer.
+//! System notifications: chat messages, pokes and the new-audio-stream offer.
 //!
-//! The in-app snackbar is enough while the window is in front; a poke is
-//! exactly the thing that should find you in another window, though. When
-//! Settings → Notifications › Poke notifications is on, the same poke also
-//! goes to the desktop's notification service through the small native
+//! The in-app snackbar is enough while the window is in front; a new chat
+//! message or a poke is exactly the thing that should find you in another
+//! window, though. When Settings → Notifications keeps them on, the banner
+//! goes to the system's notification service through the small native
 //! channel below (GNotification on Linux, a notification-area balloon on
-//! Windows), which is what puts Parley's name and icon on it and lets the
-//! desktop keep it in the notification centre.
+//! Windows, a notification on Android), which is what puts Parley's name and
+//! icon on it and lets the system keep it in the notification centre.
 //!
 //! The same channel carries the "a new app started playing — include it in
 //! your stream?" offer. Linux banners get a real "Include" action button;
@@ -23,16 +23,87 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'app_log.dart';
+import 'platform/android_platform.dart';
 
-/// The platform channel served by `linux/runner/my_application.cc` and
-/// `windows/runner/flutter_window.cpp`.
+/// The platform channel served by `linux/runner/my_application.cc`,
+/// `windows/runner/flutter_window.cpp` and Android's `MainActivity`.
 const MethodChannel notificationsChannel = MethodChannel(
   'parley/notifications',
 );
 
-/// Desktops with a notification backend in this build. Android keeps the
-/// in-app notice only, so the switch is not offered there.
-bool get systemNotificationsSupported => Platform.isLinux || Platform.isWindows;
+/// Platforms whose notification backend can show the chat/poke switches.
+bool get systemNotificationsSupported =>
+    Platform.isLinux || Platform.isWindows || Platform.isAndroid;
+
+/// Notification banners with actions: share-audio offers stay desktop-only.
+bool get _desktopBannerSupported => Platform.isLinux || Platform.isWindows;
+
+/// Ask Android for the runtime notification permission (always granted on
+/// older releases and on desktops). Call it when turning a notification
+/// switch on or when a channel is joined so the first banner can show.
+Future<bool> requestSystemNotificationPermission() async {
+  if (!Platform.isAndroid) return true;
+  try {
+    return await AndroidPlatform.requestPermissions(const [
+      'android.permission.POST_NOTIFICATIONS',
+    ]);
+  } catch (e) {
+    AppLog.write('dart', 'notifications: permission request failed: $e');
+    return false;
+  }
+}
+
+/// A chat message's notification headline: the sender, or a neutral title
+/// when the server did not send a name yet.
+String chatNotificationTitle(String from) {
+  final name = from.trim();
+  return name.isEmpty ? 'New chat message' : name;
+}
+
+/// One-line chat preview for the notification body: whitespace collapsed,
+/// attachment-only messages named, long text shortened, channel prefixed.
+String chatNotificationBody({
+  required String text,
+  String? attachmentName,
+  String? channel,
+}) {
+  const maxChars = 180;
+  var preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (preview.isEmpty) {
+    final file = (attachmentName ?? '').trim();
+    preview = file.isEmpty ? 'New message' : 'Sent a file: $file';
+  }
+  if (preview.length > maxChars) {
+    preview = '${preview.substring(0, maxChars - 1).trimRight()}…';
+  }
+  final place = (channel ?? '').trim();
+  return place.isEmpty ? preview : '$place: $preview';
+}
+
+/// Raise the system notification for one incoming chat message. Silently
+/// does nothing on a platform (or in a test) without the native channel.
+Future<void> showChatNotification({
+  required String from,
+  String? channel,
+  required String text,
+  String? attachmentName,
+}) async {
+  if (!systemNotificationsSupported) return;
+  try {
+    await notificationsChannel.invokeMethod<bool>('chat', {
+      'title': chatNotificationTitle(from),
+      'body': chatNotificationBody(
+        text: text,
+        attachmentName: attachmentName,
+        channel: channel,
+      ),
+    });
+  } on MissingPluginException {
+    // Tests and runner builds without the channel: the in-app chat is enough.
+  } catch (e) {
+    AppLog.write('dart', 'notifications: chat failed: $e');
+  }
+}
 
 /// The system notification's headline: the poke itself.
 String pokeNotificationTitle(String from) => '$from poked you';
@@ -87,7 +158,7 @@ Future<bool> showShareAudioOfferNotification({
   required String app,
   String? description,
 }) async {
-  if (!systemNotificationsSupported) return false;
+  if (!_desktopBannerSupported) return false;
   try {
     final shown = await notificationsChannel.invokeMethod<bool>('shareAudio', {
       'title': shareAudioOfferTitle(app),

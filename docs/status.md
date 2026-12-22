@@ -26,8 +26,8 @@ and MoQ media on 4445.
 | Hardware encode: VA-API Linux, Media Foundation Windows, MediaCodec Android | shipping | VAAPI keyframe/rate tests; platform backend unit tests; Windows and Android release builds |
 | Hardware decode: VA-API, Media Foundation, MediaCodec with software fallback | shipping | backend round-trip tests; Linux hardware stream run; cross-target builds |
 | Adaptive publisher: capped VBR, 2 s IDR, FPS-first two-stage, snap-back | shipping | `parley-core` controller tests; live 1080p/30 screen share |
-| Camera share (Linux V4L2, Android Camera2) | shipping | conversion/rotation unit tests; Android release build; a live Linux camera run is still the manual check |
-| Poke notifications (in-app notice, opt-in desktop banner), wheel volume on roster rows | shipping | server routing test; widget tests; Linux GNotification/Windows balloon runners are compile-checked only |
+| Camera share (Linux V4L2, Android Camera2) | shipping | format conversion and device-node parsing unit tests; Linux all-node discovery with YUYV first then raw-format fallback; Android release build; a live Linux camera run is still the manual check |
+| System notifications: chat messages (on by default) and opt-in pokes on Linux/Windows/Android, plus in-app poke notice and wheel volume on roster rows | shipping | server routing test; Dart widget/formatting tests; Linux GNotification/Windows balloon and Android notification runners are compile-checked only |
 | Flutter client: session, channels, chat, voice, share watch/send, fullscreen | shipping | widget tests, release bundle, live two-machine runs |
 | Windows client: voice, chat, share send/watch, WGC + WASAPI audio, MF codecs | shipping, cross-built | CI cross-build; no live Windows desktop in this repository's CI |
 | Android client: voice, chat, screen/camera share, MediaCodec, APK updater | shipping | release build; no live Android device in this repository's CI |

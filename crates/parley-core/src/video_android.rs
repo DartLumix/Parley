@@ -70,6 +70,15 @@ fn jni_error(env: &mut JNIEnv, what: &str, e: impl std::fmt::Display) -> Error {
     Error::Codec(format!("Android {what}: {e}"))
 }
 
+/// Ignored JNI calls (close, bitrate updates) can leave a pending Java
+/// exception. The next real call on the same thread would then fail with
+/// "JNI called with pending exception", so always clear it.
+fn clear_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 /// A hardware MediaCodec H.264 encoder.
 pub struct MediaCodecEncoder {
     vm: JavaVM,
@@ -250,12 +259,17 @@ impl VideoEncoder for MediaCodecEncoder {
         let Ok(mut env) = self.vm.attach_current_thread() else {
             return;
         };
-        let _ = env.call_method(
-            self.codec.as_obj(),
-            "setBitrate",
-            "(I)V",
-            &[JValue::Int(bps as i32)],
-        );
+        if env
+            .call_method(
+                self.codec.as_obj(),
+                "setBitrate",
+                "(I)V",
+                &[JValue::Int(bps as i32)],
+            )
+            .is_err()
+        {
+            clear_exception(&mut env);
+        }
     }
 }
 
@@ -263,6 +277,7 @@ impl Drop for MediaCodecEncoder {
     fn drop(&mut self) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
             let _ = env.call_method(self.codec.as_obj(), "close", "()V", &[]);
+            clear_exception(&mut env);
         }
     }
 }
@@ -381,6 +396,7 @@ impl Drop for MediaCodecDecoder {
     fn drop(&mut self) {
         if let Ok(mut env) = self.vm.attach_current_thread() {
             let _ = env.call_method(self.codec.as_obj(), "close", "()V", &[]);
+            clear_exception(&mut env);
         }
     }
 }

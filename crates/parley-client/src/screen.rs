@@ -579,6 +579,9 @@ struct ShareEncoder {
     /// created for it must accept DMA-BUF directly; silently choosing the
     /// software backend would make every subsequent frame fail.
     requires_dmabuf: bool,
+    /// A hardware encoder failed mid-stream and this share moved to the
+    /// software backend; later rebuilds stay on software.
+    software_fallback: bool,
     /// The previous capture buffer. The 1 Hz keepalive repeats the same
     /// `Arc`, which is exactly what “static screen” means here.
     last_capture: Option<Arc<Vec<u8>>>,
@@ -1581,6 +1584,7 @@ impl ShareEncoder {
             pending_decision: None,
             pending_resolution: None,
             requires_dmabuf,
+            software_fallback: false,
             last_capture: None,
             static_scene: false,
             encoder: None,
@@ -1685,8 +1689,15 @@ impl ShareEncoder {
             fit_encoder_dims(width as usize, height as usize, self.options.max_height);
         let (wanted_w, wanted_h) =
             fit_encoder_dims(width as usize, height as usize, Some(base_h as u32));
+        // Release the old encoder BEFORE creating its replacement. On
+        // Android two live MediaCodec AVC encoders can exceed the device's
+        // simultaneous-codec limit, so creating the new one first made the
+        // adaptive rebuild fail on every phone (both camera and screen).
+        self.encoder = None;
         let created = if self.requires_dmabuf {
             parley_core::video::create_encoder_auto_dmabuf(wanted_w, wanted_h)
+        } else if self.software_fallback {
+            parley_core::video::create_software_encoder(wanted_w, wanted_h)
         } else {
             create_encoder_auto(wanted_w, wanted_h)
         };
@@ -1815,8 +1826,13 @@ impl ShareEncoder {
     /// changes never come here, so the common adaptation path has no
     /// teardown.
     fn rebuild_encoder(&mut self, width: u32, height: u32) -> bool {
+        // Drop the old codec first for the same reason as `negotiate`: the
+        // replacement must not need two hardware encoder instances at once.
+        self.encoder = None;
         let created = if self.requires_dmabuf {
             parley_core::video::create_encoder_auto_dmabuf(width as usize, height as usize)
+        } else if self.software_fallback {
+            parley_core::video::create_software_encoder(width as usize, height as usize)
         } else {
             create_encoder_auto(width as usize, height as usize)
         };
@@ -1841,6 +1857,55 @@ impl ShareEncoder {
             }
             Err(e) => {
                 eprintln!("share: Stage 2 encoder rebuild failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// A hardware encoder that fails mid-stream must not end the share:
+    /// drop it, create the software encoder, and continue with an IDR on
+    /// the next frame. Returns false when no fallback is possible (DMA-BUF
+    /// capture needs a hardware encoder, or software already failed).
+    fn switch_to_software(&mut self) -> bool {
+        if self.requires_dmabuf || self.software_fallback {
+            return false;
+        }
+        self.software_fallback = true;
+        self.encoder = None;
+        self.pending_decision = None;
+        self.pending_resolution = None;
+        let (sw, sh) = self.source;
+        if sw == 0 || sh == 0 {
+            return false;
+        }
+        let (_, base_h) = fit_encoder_dims(sw, sh, self.options.max_height);
+        let (wanted_w, wanted_h) = fit_encoder_dims(sw, sh, Some(base_h as u32));
+        match parley_core::video::create_software_encoder(wanted_w, wanted_h) {
+            Ok(mut enc) => {
+                let (w, h) = enc.dimensions();
+                let bps = self.adaptive.nominal_bitrate().min(u64::from(u32::MAX)) as u32;
+                enc.set_bitrate(bps);
+                enc.force_keyframe();
+                let eff = self.paced_fps();
+                self.encoder = Some(enc);
+                self.stream = (w as u32, h as u32);
+                self.last_keyframe = std::time::Instant::now();
+                if let Some(moq) = self.moq.as_mut() {
+                    moq.set_video_dimensions(w as u32, h as u32);
+                    moq.set_video_framerate(eff.round().max(1.0));
+                }
+                if let Some(tap) = &self.tap {
+                    tap.stream_info(StreamInfo {
+                        width: w as u32,
+                        height: h as u32,
+                        fps: eff,
+                    });
+                }
+                eprintln!("share: continuing with software encoder {w}x{h}");
+                true
+            }
+            Err(e) => {
+                eprintln!("share: software fallback failed: {e}");
                 false
             }
         }
@@ -2077,12 +2142,16 @@ impl ShareEncoder {
         let keyframe = match encoded {
             Ok(k) => k,
             Err(e) => {
-                // An encoder error is not backpressure. Keeping the share
-                // "active" after this would show every viewer a frozen
-                // picture forever; end it and let the supervisor report a
-                // stopped share instead.
+                // A hardware encoder can fail mid-stream (Android resource
+                // preemption, driver reset). Fall back to software once
+                // instead of ending the share; if that is impossible or the
+                // software encoder also fails, end it and let the supervisor
+                // report a stopped share instead of freezing every viewer.
                 eprintln!("share: encode failed: {e}");
                 self.annexb = annexb;
+                if self.switch_to_software() {
+                    return true;
+                }
                 return false;
             }
         };

@@ -1,6 +1,9 @@
 package dev.parley.app
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -11,6 +14,8 @@ import android.os.Bundle
 import android.provider.Settings
 import android.system.Os
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
@@ -25,6 +30,8 @@ import java.io.File
  */
 class MainActivity : FlutterActivity() {
     private val channelName = "parley/platform"
+    private val notificationsChannelName = "parley/notifications"
+    private val notificationChannelId = "parley-notifications"
     private val permissionRequestCode = 4701
     private val screenCaptureRequestCode = 4702
     private var pendingPermissions: MethodChannel.Result? = null
@@ -146,11 +153,106 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+        configureNotificationsChannel(flutterEngine)
+    }
+
+    private fun configureNotificationsChannel(flutterEngine: FlutterEngine) {
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            notificationsChannelName,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "notify" -> result.success(
+                    showSystemNotification(
+                        POKE_NOTIFICATION_ID,
+                        call.argument<String>("title"),
+                        call.argument<String>("body"),
+                        "poke",
+                    ),
+                )
+
+                "chat" -> result.success(
+                    showSystemNotification(
+                        CHAT_NOTIFICATION_ID,
+                        call.argument<String>("title"),
+                        call.argument<String>("body"),
+                        "chat",
+                    ),
+                )
+
+                // Share-audio offers are a desktop feature.
+                "shareAudio" -> result.success(false)
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    /** One notification per kind: a newer chat or poke updates its banner. */
+    private fun showSystemNotification(
+        id: Int,
+        title: String?,
+        body: String?,
+        kind: String,
+    ): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        val manager = getSystemService(NotificationManager::class.java) ?: return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    notificationChannelId,
+                    "Chat and poke notifications",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "New chat messages and pokes"
+                },
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).addFlags(
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            ),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val message = body.orEmpty()
+        val builder = NotificationCompat.Builder(this, notificationChannelId)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentTitle(title?.takeIf { it.isNotBlank() } ?: "Parley")
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(
+                if (kind == "chat") {
+                    NotificationCompat.CATEGORY_MESSAGE
+                } else {
+                    NotificationCompat.CATEGORY_SOCIAL
+                },
+            )
+        return try {
+            NotificationManagerCompat.from(this).notify(id, builder.build())
+            true
+        } catch (e: Exception) {
+            false
+        }
     }
 
     private fun requestPermissions(wanted: List<String>, result: MethodChannel.Result) {
         val needed = wanted
             .filter { it in KNOWN_PERMISSIONS }
+            // POST_NOTIFICATIONS only exists as a runtime permission on
+            // Android 13+; older releases always allow notifications.
+            .filter {
+                !(it == Manifest.permission.POST_NOTIFICATIONS &&
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU)
+            }
             .filter {
                 ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
             }
@@ -299,6 +401,9 @@ class MainActivity : FlutterActivity() {
         init {
             System.loadLibrary("parley_flutter")
         }
+
+        private const val CHAT_NOTIFICATION_ID = 4703
+        private const val POKE_NOTIFICATION_ID = 4704
 
         val KNOWN_PERMISSIONS = setOf(
             Manifest.permission.RECORD_AUDIO,

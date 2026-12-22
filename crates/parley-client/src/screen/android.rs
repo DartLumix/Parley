@@ -36,6 +36,12 @@ struct Sink {
 
 static SINK: LazyLock<Mutex<Option<Sink>>> = LazyLock::new(|| Mutex::new(None));
 
+/// Recover the slot after a panic instead of poisoning every later JNI
+/// call: an `unwrap()` on a poisoned lock would abort the Android app.
+fn sink_slot() -> std::sync::MutexGuard<'static, Option<Sink>> {
+    SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Called from `ShareService.nativePushFrame` on the screen ImageReader
 /// thread. The buffer is RGBA (`PixelFormat.RGBA_8888`), with `row_stride`
 /// bytes per row. The shared encoder wants tightly packed BGRA, so this is
@@ -80,7 +86,7 @@ pub fn android_push_frame(width: u32, height: u32, row_stride: usize, rgba: &[u8
 /// negotiated.
 fn send_bgra(width: u32, height: u32, bgra: Vec<u8>) {
     let row_bytes = width as usize * 4;
-    let mut slot = SINK.lock().unwrap();
+    let mut slot = sink_slot();
     let Some(sink) = slot.as_mut() else {
         return;
     };
@@ -265,7 +271,7 @@ fn convert_yuv<const ROT: u32, const MIRROR: bool>(
 /// the service being destroyed). The supervisor treats this like a capture
 /// thread ending: tear down the encoder and report `ShareEvent::Ended`.
 pub fn android_capture_ended() {
-    let sink = SINK.lock().unwrap().take();
+    let sink = sink_slot().take();
     if let Some(sink) = sink {
         let _ = sink.done.send(());
     }
@@ -275,7 +281,7 @@ pub fn android_capture_ended() {
 /// normal end signal cannot win the race with this failure: there is one
 /// terminal event per share, and it carries the useful message.
 pub fn android_capture_failed(reason: String) {
-    let sink = SINK.lock().unwrap().take();
+    let sink = sink_slot().take();
     if let Some(sink) = sink {
         let _ = sink.failed.send(reason);
     }
@@ -303,7 +309,7 @@ fn start_internal(
     let (failed_tx, mut failed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
     {
-        let mut slot = SINK.lock().unwrap();
+        let mut slot = sink_slot();
         if slot.is_some() {
             return Err("a share is already active".to_string());
         }
@@ -338,7 +344,7 @@ fn start_internal(
         }) {
         Ok(handle) => handle,
         Err(e) => {
-            let _ = SINK.lock().unwrap().take();
+            let _ = sink_slot().take();
             return Err(format!("android encoder thread: {e}"));
         }
     };
@@ -354,7 +360,7 @@ fn start_internal(
         };
         // Drop the only sender first: this wakes the encoder if it is
         // waiting for a frame, then the join finishes promptly.
-        let _ = SINK.lock().unwrap().take();
+        let _ = sink_slot().take();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = enc_handle.join();
         })

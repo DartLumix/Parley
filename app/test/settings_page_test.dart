@@ -22,6 +22,7 @@ void main() {
     micAutogain: false,
     micAutogainTargetDb: -18,
     pokeNotifications: false,
+    chatNotifications: true,
     autoDownloadMaxMb: 0,
     autoDownloadDir: '',
   );
@@ -209,6 +210,22 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved.last.micAutogainTargetDb, lessThan(-18));
     expect(saved.last.micAutogainTargetDb, greaterThanOrEqualTo(-36));
+  });
+
+  testWidgets('chat notifications can be turned off and persist', (
+    tester,
+  ) async {
+    final saved = <AppSettings>[];
+    await tester.pumpWidget(host(saved));
+    await tester.pumpAndSettle();
+
+    await tester.scrollUntilVisible(find.text('Chat notifications'), 200);
+    await tester.tap(find.text('Chat notifications'));
+    await tester.pumpAndSettle();
+
+    expect(saved.last.chatNotifications, isFalse);
+    expect(saved.last.pokeNotifications, initial.pokeNotifications);
+    expect(saved.last.echoCancel, initial.echoCancel, reason: 'one control');
   });
 
   testWidgets('poke system notifications are opt-in and persisted', (

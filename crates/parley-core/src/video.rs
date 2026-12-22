@@ -1353,6 +1353,25 @@ pub fn create_encoder_auto_dmabuf(
     create_encoder_auto_impl(width, height, true)
 }
 
+/// Construct the software encoder directly, bypassing the hardware
+/// preference. A running hardware encoder that fails mid-stream uses this
+/// to continue the share instead of ending it.
+pub fn create_software_encoder(
+    width: usize,
+    height: usize,
+) -> Result<Box<dyn VideoEncoder>, Error> {
+    HW_ACTIVE.store(false, Ordering::Relaxed);
+    HW_MEASURED_MFPS.store(0, Ordering::Relaxed);
+    let (width, height) = fit_software_dims(width, height);
+    let e = SoftwareEncoder::new(width, height)?;
+    eprintln!(
+        "video: software (openh264) encoder selected — {width}x{height} @ {VIDEO_FPS_SOFTWARE} \
+         fps, {} bps",
+        bitrate_for(width, height, VIDEO_FPS_SOFTWARE)
+    );
+    Ok(Box::new(e))
+}
+
 fn create_encoder_auto_impl(
     width: usize,
     height: usize,

@@ -74,8 +74,10 @@ static void notifications_method_call_cb(FlMethodChannel* channel,
   const gchar* method = fl_method_call_get_name(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
   if (g_strcmp0(method, "notify") == 0 ||
+      g_strcmp0(method, "chat") == 0 ||
       g_strcmp0(method, "shareAudio") == 0) {
     const gboolean offer = g_strcmp0(method, "shareAudio") == 0;
+    const gboolean chat = g_strcmp0(method, "chat") == 0;
     FlValue* args = fl_method_call_get_args(method_call);
     const gchar* title = nullptr;
     const gchar* body = nullptr;
@@ -113,6 +115,10 @@ static void notifications_method_call_cb(FlMethodChannel* channel,
         g_autofree gchar* id = g_strdup_printf("share-audio-%s", key);
         g_application_send_notification(app, id, notification);
         g_message("notifications: share audio offer (%s)", key);
+      } else if (chat) {
+        // One id for chat too: a burst updates the banner in place.
+        g_application_send_notification(app, "chat", notification);
+        g_message("notifications: chat (%s)", title);
       } else {
         // One id on purpose: a second poke updates the banner instead of
         // leaving a stack of them.

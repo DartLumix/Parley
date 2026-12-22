@@ -127,9 +127,12 @@ object HardwareCodec {
                 Log.w(TAG, "encoder ${info.name} rejected ${width}x${height}: ${e.message}")
                 try {
                     codec.stop()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
-                codec.release()
+                try {
+                    codec.release()
+                } catch (_: Throwable) {
+                }
             }
         }
         return null
@@ -173,9 +176,12 @@ object HardwareCodec {
                 Log.w(TAG, "decoder ${info.name} rejected: ${e.message}")
                 try {
                     codec.stop()
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                 }
-                codec.release()
+                try {
+                    codec.release()
+                } catch (_: Throwable) {
+                }
             }
         }
         return null
@@ -208,6 +214,7 @@ class HardwareEncoder internal constructor(
     // only the newest silently drops reference frames, so keep the backlog
     // and hand the Rust caller one access unit per input frame.
     private val outputs = ArrayDeque<ByteArray>()
+    @Volatile private var closed = false
     // dequeueInputBuffer(0) can legitimately have no free slot. Dropping
     // that picture would break the reference chain until the next IDR, so
     // hold a small bounded copy and feed it when a slot frees up.
@@ -225,6 +232,7 @@ class HardwareEncoder internal constructor(
      * asynchronous and the hardware pipeline can buffer the first frames.
      */
     fun encode(i420: ByteBuffer, size: Int, ptsUs: Long, keyframe: Boolean): ByteArray? {
+        if (closed) return null
         if (pendingInputs.isEmpty()) {
             val input = codec.dequeueInputBuffer(0)
             if (input >= 0) {
@@ -273,24 +281,32 @@ class HardwareEncoder internal constructor(
             codec.queueInputBuffer(input, 0, 0, ptsUs, 0)
             return
         }
-        copyPlane(i420, 0, image.planes[0], width, height, width)
-        val cw = width / 2
-        val ch = height / 2
-        val ySize = width * height
-        if (image.planes.size >= 3) {
-            copyPlane(i420, ySize, image.planes[1], cw, ch, cw)
-            copyPlane(i420, ySize + cw * ch, image.planes[2], cw, ch, cw)
-        } else if (image.planes.size == 2) {
-            // Some flexible-YUV encoders expose NV12 as one interleaved
-            // UV plane instead of separate U and V.
-            copyInterleavedUv(i420, ySize, image.planes[1], cw, ch)
+        try {
+            copyPlane(i420, 0, image.planes[0], width, height, width)
+            val cw = width / 2
+            val ch = height / 2
+            val ySize = width * height
+            if (image.planes.size >= 3) {
+                copyPlane(i420, ySize, image.planes[1], cw, ch, cw)
+                copyPlane(i420, ySize + cw * ch, image.planes[2], cw, ch, cw)
+            } else if (image.planes.size == 2) {
+                // Some flexible-YUV encoders expose NV12 as one interleaved
+                // UV plane instead of separate U and V.
+                copyInterleavedUv(i420, ySize, image.planes[1], cw, ch)
+            }
+            val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+            codec.queueInputBuffer(input, 0, size, ptsUs, flags)
+        } finally {
+            // Every input Image acquired from MediaCodec must be closed,
+            // even when queueing fails. Leaking one per frame exhausts
+            // the codec's buffer bookkeeping after a few seconds at 30 fps
+            // and takes down both camera and screen shares.
+            image.close()
         }
-        val flags = if (keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-        codec.queueInputBuffer(input, 0, size, ptsUs, flags)
     }
 
     fun setBitrate(bps: Int) {
-        if (bps <= 0) return
+        if (closed || bps <= 0) return
         try {
             val params = android.os.Bundle()
             params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bps)
@@ -300,23 +316,26 @@ class HardwareEncoder internal constructor(
         }
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
+        closed = true
         try {
             codec.stop()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
-        codec.release()
+        try {
+            codec.release()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun drain() {
         while (true) {
             val info = MediaCodec.BufferInfo()
-            val index = try {
-                codec.dequeueOutputBuffer(info, 0)
-            } catch (e: Exception) {
-                Log.w("ParleyCodec", "encoder drain failed: ${e.message}")
-                return
-            }
+            // Codec errors must reach Rust so it can switch this share to
+            // the software encoder; swallowing them froze the stream.
+            val index = codec.dequeueOutputBuffer(info, 0)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -377,10 +396,27 @@ class HardwareEncoder internal constructor(
         val pixelStride = plane.pixelStride
         val srcBase = src.position()
         val dstBase = dst.position()
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val value = src.get(srcBase + offset + y * srcRow + x)
-                dst.put(dstBase + y * rowStride + x * pixelStride, value)
+        if (pixelStride == 1) {
+            // Bulk row copies: per-pixel absolute ByteBuffer access was
+            // slow enough to push the encoder into the adaptive rebuild
+            // path on every phone.
+            val s = src.duplicate()
+            val d = dst.duplicate()
+            for (y in 0 until h) {
+                val sPos = srcBase + offset + y * srcRow
+                val dPos = dstBase + y * rowStride
+                s.limit(sPos + w)
+                s.position(sPos)
+                d.limit(dPos + w)
+                d.position(dPos)
+                d.put(s)
+            }
+        } else {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val value = src.get(srcBase + offset + y * srcRow + x)
+                    dst.put(dstBase + y * rowStride + x * pixelStride, value)
+                }
             }
         }
     }
@@ -398,12 +434,39 @@ class HardwareEncoder internal constructor(
         val pixelStride = plane.pixelStride.coerceAtLeast(1)
         val srcBase = src.position()
         val dstBase = dst.position()
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                val out = dstBase + y * rowStride + x * pixelStride
-                dst.put(out, src.get(srcBase + offset + y * w + x))
-                if (pixelStride > 1) {
-                    dst.put(out + 1, src.get(srcBase + offset + w * h + y * w + x))
+        if (pixelStride == 2) {
+            val uRow = ByteArray(w)
+            val vRow = ByteArray(w)
+            val outRow = ByteArray(w * 2)
+            val s = src.duplicate()
+            val d = dst.duplicate()
+            val vBase = srcBase + offset + w * h
+            for (y in 0 until h) {
+                val uStart = srcBase + offset + y * w
+                s.limit(uStart + w)
+                s.position(uStart)
+                s.get(uRow)
+                val vStart = vBase + y * w
+                s.limit(vStart + w)
+                s.position(vStart)
+                s.get(vRow)
+                for (x in 0 until w) {
+                    outRow[x * 2] = uRow[x]
+                    outRow[x * 2 + 1] = vRow[x]
+                }
+                val dPos = dstBase + y * rowStride
+                d.limit(dPos + w * 2)
+                d.position(dPos)
+                d.put(outRow)
+            }
+        } else {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val out = dstBase + y * rowStride + x * pixelStride
+                    dst.put(out, src.get(srcBase + offset + y * w + x))
+                    if (pixelStride > 1) {
+                        dst.put(out + 1, src.get(srcBase + offset + w * h + y * w + x))
+                    }
                 }
             }
         }
@@ -486,12 +549,14 @@ class HardwareDecoder internal constructor(
     @Volatile private var width: Int,
     @Volatile private var height: Int,
 ) {
+    @Volatile private var closed = false
     // A zero-timeout dequeue can legitimately find no free input buffer. A
     // P-frame dropped at that moment would corrupt every frame until the next
     // IDR, so hold undelivered access units and feed them as slots free up.
     private val pending = ArrayDeque<Pair<ByteArray, Long>>()
 
     fun decode(annexb: ByteBuffer, ptsUs: Long): ByteArray? {
+        if (closed) return null
         val size = annexb.remaining()
         val bytes = ByteArray(size)
         annexb.get(bytes)
@@ -522,24 +587,27 @@ class HardwareDecoder internal constructor(
         return drain()
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
+        closed = true
         try {
             codec.stop()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
-        codec.release()
+        try {
+            codec.release()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun drain(): ByteArray? {
         var latest: ByteArray? = null
         while (true) {
             val info = MediaCodec.BufferInfo()
-            val index = try {
-                codec.dequeueOutputBuffer(info, 0)
-            } catch (e: Exception) {
-                Log.w("ParleyCodec", "decoder drain failed: ${e.message}")
-                return latest
-            }
+            // Let codec errors propagate so Rust can rebuild this decoder
+            // as software instead of accepting a silent, frozen stream.
+            val index = codec.dequeueOutputBuffer(info, 0)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> return latest
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -559,8 +627,11 @@ class HardwareDecoder internal constructor(
                 index >= 0 -> {
                     val image = codec.getOutputImage(index)
                     if (image != null) {
-                        latest = toI420(image)
-                        image.close()
+                        try {
+                            latest = toI420(image)
+                        } finally {
+                            image.close()
+                        }
                     }
                     codec.releaseOutputBuffer(index, false)
                 }
@@ -576,10 +647,10 @@ class HardwareDecoder internal constructor(
         val out = ByteBuffer.allocate(8 + w * h + 2 * cw * ch).order(ByteOrder.LITTLE_ENDIAN)
         out.putInt(w)
         out.putInt(h)
-        copyPlane(image.planes[0], w, h, cw, out)
+        copyPlane(image.planes[0], w, h, out)
         if (image.planes.size >= 3) {
-            copyPlane(image.planes[1], cw, ch, cw, out)
-            copyPlane(image.planes[2], cw, ch, cw, out)
+            copyPlane(image.planes[1], cw, ch, out)
+            copyPlane(image.planes[2], cw, ch, out)
         } else if (image.planes.size == 2) {
             copyInterleavedUv(image.planes[1], cw, ch, out)
         }
@@ -590,16 +661,25 @@ class HardwareDecoder internal constructor(
         plane: android.media.Image.Plane,
         w: Int,
         h: Int,
-        @Suppress("UNUSED_PARAMETER") cw: Int,
         out: ByteBuffer,
     ) {
         val src = plane.buffer
         val rowStride = plane.rowStride
         val pixelStride = plane.pixelStride
         val base = src.position()
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                out.put(src.get(base + y * rowStride + x * pixelStride))
+        if (pixelStride == 1) {
+            val s = src.duplicate()
+            for (y in 0 until h) {
+                val pos = base + y * rowStride
+                s.limit(pos + w)
+                s.position(pos)
+                out.put(s)
+            }
+        } else {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    out.put(src.get(base + y * rowStride + x * pixelStride))
+                }
             }
         }
     }
@@ -615,18 +695,36 @@ class HardwareDecoder internal constructor(
         val rowStride = plane.rowStride
         val pixelStride = plane.pixelStride.coerceAtLeast(1)
         val base = src.position()
-        // U plane, then V plane: the Rust decoder expects I420, not NV12.
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                out.put(src.get(base + y * rowStride + x * pixelStride))
+        if (pixelStride == 2) {
+            val scratch = ByteArray(w * 2)
+            val row = ByteArray(w)
+            val s = src.duplicate()
+            // U plane, then V plane: the Rust decoder expects I420, not NV12.
+            for (pass in 0..1) {
+                for (y in 0 until h) {
+                    val pos = base + y * rowStride
+                    s.limit(pos + w * 2)
+                    s.position(pos)
+                    s.get(scratch, 0, w * 2)
+                    for (x in 0 until w) {
+                        row[x] = scratch[x * 2 + pass]
+                    }
+                    out.put(row)
+                }
             }
-        }
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                if (pixelStride > 1) {
-                    out.put(src.get(base + y * rowStride + x * pixelStride + 1))
-                } else {
-                    out.put(128.toByte())
+        } else {
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    out.put(src.get(base + y * rowStride + x * pixelStride))
+                }
+            }
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    if (pixelStride > 1) {
+                        out.put(src.get(base + y * rowStride + x * pixelStride + 1))
+                    } else {
+                        out.put(128.toByte())
+                    }
                 }
             }
         }

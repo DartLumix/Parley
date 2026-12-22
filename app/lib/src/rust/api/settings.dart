@@ -78,6 +78,12 @@ class AppSettings {
   /// show it; a build without a notification backend simply ignores it.
   final bool pokeNotifications;
 
+  /// Raise a system notification for new chat messages from other
+  /// people. On by default: chat is the main conversation channel and
+  /// the banner is only useful when it reaches outside the window.
+  /// Android needs the runtime POST_NOTIFICATIONS permission first.
+  final bool chatNotifications;
+
   /// Auto-download incoming chat attachments smaller than this, in MB.
   /// 0 turns auto-download off (the default); the comparison is strict.
   final int autoDownloadMaxMb;
@@ -99,6 +105,7 @@ class AppSettings {
     required this.micAutogain,
     required this.micAutogainTargetDb,
     required this.pokeNotifications,
+    required this.chatNotifications,
     required this.autoDownloadMaxMb,
     required this.autoDownloadDir,
   });
@@ -120,6 +127,7 @@ class AppSettings {
       micAutogain.hashCode ^
       micAutogainTargetDb.hashCode ^
       pokeNotifications.hashCode ^
+      chatNotifications.hashCode ^
       autoDownloadMaxMb.hashCode ^
       autoDownloadDir.hashCode;
 
@@ -140,6 +148,7 @@ class AppSettings {
           micAutogain == other.micAutogain &&
           micAutogainTargetDb == other.micAutogainTargetDb &&
           pokeNotifications == other.pokeNotifications &&
+          chatNotifications == other.chatNotifications &&
           autoDownloadMaxMb == other.autoDownloadMaxMb &&
           autoDownloadDir == other.autoDownloadDir;
 }

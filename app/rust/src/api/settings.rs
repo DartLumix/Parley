@@ -64,6 +64,11 @@ pub struct AppSettings {
     /// system banner is the louder option. The Shell side decides how to
     /// show it; a build without a notification backend simply ignores it.
     pub poke_notifications: bool,
+    /// Raise a system notification for new chat messages from other
+    /// people. On by default: chat is the main conversation channel and
+    /// the banner is only useful when it reaches outside the window.
+    /// Android needs the runtime POST_NOTIFICATIONS permission first.
+    pub chat_notifications: bool,
     /// Auto-download incoming chat attachments smaller than this, in MB.
     /// 0 turns auto-download off (the default); the comparison is strict.
     pub auto_download_max_mb: u32,
@@ -108,6 +113,7 @@ impl Default for AppSettings {
             mic_autogain: false,
             mic_autogain_target_db: -18,
             poke_notifications: false,
+            chat_notifications: true,
             auto_download_max_mb: 0,
             auto_download_dir: String::new(),
         }
@@ -317,6 +323,7 @@ mod tests {
         assert!(!parsed.mic_autogain, "autogain stays opt-in");
         assert_eq!(parsed.mic_autogain_target_db, -18);
         assert!(!parsed.poke_notifications, "system pokes stay opt-in");
+        assert!(parsed.chat_notifications, "chat notifications start on");
         assert_eq!(parsed.auto_download_max_mb, 0, "auto-download starts off");
         assert_eq!(parsed.auto_download_dir, "");
         assert_eq!(parsed.echo_level, AppSettings::default().echo_level);
@@ -352,6 +359,7 @@ mod tests {
             mic_autogain: true,
             mic_autogain_target_db: -20,
             poke_notifications: true,
+            chat_notifications: false,
             auto_download_max_mb: 5,
             auto_download_dir: "/tmp/parley-attachments".to_string(),
         };
@@ -390,6 +398,7 @@ mod tests {
             mic_autogain: true,
             mic_autogain_target_db: -22,
             poke_notifications: true,
+            chat_notifications: false,
             auto_download_max_mb: 10,
             auto_download_dir: "/tmp/parley-attachments-live".to_string(),
         };

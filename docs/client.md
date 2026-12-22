@@ -77,6 +77,10 @@ same trust decision.
   default: unpinned messages vanish after 24 hours. The pushpin on a row
   pins it (and unpins it) so it survives; mods and admins can turn
   disappearing chat off per channel in **Server management → Channels**.
+  Live messages from other people also raise a system notification (Linux
+  GNotification, Windows tray balloon, Android notification) while
+  Settings → Notifications › *Chat notifications* is on; it is on by
+  default and history replay or your own messages never notify.
 - **Stays signed in** — closing the window is not signing out: the app
   keeps the server-issued session token in
   `~/.config/parley/session.toml` (owner-only, never the password) and
@@ -113,18 +117,22 @@ same trust decision.
   in a channel or in the idle list. The server sends it to that user
   alone; their client plays a distinct cue and shows an in-app notice with
   a *Poke back* action. Settings → Notifications › *Poke notifications*
-  additionally raises a desktop notification (GNotification on Linux, a
-  notification-area banner on Windows), which is what finds someone who is
-  in another window; clicking it brings Parley back. It is off by default,
-  and *Mute all* keeps the cue silent, like every other local sound.
+  additionally raises a system notification (GNotification on Linux, a
+  notification-area banner on Windows, a notification on Android), which
+  is what finds someone who is in another window; clicking it brings
+  Parley back. It is off by default, and *Mute all* keeps the cue silent,
+  like every other local sound.
 - **Screen share** — *Share screen* in the floating bar asks for a
   resolution and frame-rate cap first (defaults from Settings, *Source*
   means the capture's own size and rate — caps never upscale), then the
   platform asks which monitor or window (the desktop portal on Linux,
   the Windows Graphics Capture picker on Windows). The dialog's *Source*
-  choice switches to *Camera* on Linux: the first V4L2 device that offers
-  YUYV is captured (1280x720, falling back to 960x540/640x480) and sent
-  through the same H.264 path and preview. A camera share has no share
+  choice switches to *Camera* on Linux: every `/dev/video*` node is
+  checked (including virtual cameras and high indices), YUYV is preferred
+  (1280x720, then 960x540/640x480 and driver-reported sizes), and raw
+  formats such as UYVY, NV12/NV21, YU12/YV12, RGB/BGR and GREY are used
+  when no YUYV mode works. Frames go through the same H.264 path and
+  preview. A camera share has no share
   audio, and because one user has one video stream it replaces a screen
   share rather than running beside it. Windows hides the camera choice
   until a Media Foundation source exists. For a screen share the same
@@ -187,8 +195,9 @@ same trust decision.
 - **Settings** — the gear in the app bar: video (hardware encoding,
   default share resolution and frame rate), audio (echo cancellation,
   which applies to the next channel you join), chat files (the
-  auto-download size threshold and folder), notifications (the opt-in
-  desktop poke banner), account (the connected server and account, plus
+  auto-download size threshold and folder), notifications (chat-message
+  system notifications, on by default, and the opt-in poke banner), account
+  (the connected server and account, plus
   *Sign out*) and updates. Every control saves immediately to
   `~/.config/parley/settings.toml`; a preference that only takes effect at
   encoder/AEC creation says so on the page.
@@ -278,7 +287,9 @@ folder.
 | an update downloads, the app closes and the old version opens again | the swap script force-closes a stuck process, starts the new build, and rolls back to the old one if it exits immediately; the reason is in `~/.cache/parley/update.log` (`%LOCALAPPDATA%\parley\update.log` on Windows). Settings → Updates also shows that the last handoff did not finish. Send that log from Settings → Support › Report a problem |
 | others hear me but I hear nothing | the native device thread watches the render callback and stream errors, and reopens the audio devices automatically after a device switch, driver reset or another application taking the output. If it persists, the `voice:` lines are in the report's `rust-current.log` |
 | I deafened but can still unmute my mic | while deafened the mic/AFK buttons are replaced by a disabled *Deafened* label; only the headset button undeafens, restoring both directions |
-| no desktop banner when someone pokes me | it is opt-in: Settings → Notifications › *Poke notifications*. Linux needs a running notification service; the in-app notice and the cue work without it |
+| no system banner when someone pokes me | it is opt-in: Settings → Notifications › *Poke notifications*. Linux needs a running notification service; the in-app notice and the cue work without it |
+| no system banner for new chat messages | check Settings → Notifications › *Chat notifications* (on by default). On Android 13+ allow notification permission; the system may also hide Parley's channel in its notification settings |
+| Share screen › *Camera* says no usable camera | Parley checks every `/dev/video*` node, including virtual cameras, and supports raw formats beyond YUYV (UYVY, NV12/NV21, YU12/YV12, RGB/BGR, GREY). The error names each device and the formats it offers; an MJPEG-only camera is not supported |
 | *Apply sounds* says a file is missing | the MP3 must be named exactly `join.mp3`/`leave.mp3`/`afk.mp3` in the folder the Profile page prints, and edited files need another *Apply* |
 | a chat file card will not download | the message expired (24 h ephemeral, unless pinned) or the server's disk is full — the server log names the missing id |
 

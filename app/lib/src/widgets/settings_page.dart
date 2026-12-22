@@ -342,15 +342,55 @@ class _SettingsPageState extends State<SettingsPage> {
             _section(theme, 'Notifications'),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
+              title: const Text('Chat notifications'),
+              subtitle: const Text(
+                'Raise a system notification for new chat messages from '
+                'other people. Messages in the open app still appear in the '
+                'chat panel. On by default; Android asks for notification '
+                'permission the first time.',
+              ),
+              value: s.chatNotifications,
+              onChanged: (v) async {
+                if (v) {
+                  final granted = await requestSystemNotificationPermission();
+                  if (!granted) {
+                    if (mounted) {
+                      setState(
+                        () => _error =
+                            'Notification permission is required for chat notifications.',
+                      );
+                    }
+                    return;
+                  }
+                }
+                if (mounted) await _update(_copy(chatNotifications: v));
+              },
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
               title: const Text('Poke notifications'),
               subtitle: const Text(
-                'Raise a desktop notification when someone pokes you, so '
+                'Raise a system notification when someone pokes you, so '
                 'the poke reaches you while Parley is in the background. '
                 'The in-app notice and the poke sound stay on either way. '
                 'Off by default.',
               ),
               value: s.pokeNotifications,
-              onChanged: (v) => _update(_copy(pokeNotifications: v)),
+              onChanged: (v) async {
+                if (v) {
+                  final granted = await requestSystemNotificationPermission();
+                  if (!granted) {
+                    if (mounted) {
+                      setState(
+                        () => _error =
+                            'Notification permission is required for poke notifications.',
+                      );
+                    }
+                    return;
+                  }
+                }
+                if (mounted) await _update(_copy(pokeNotifications: v));
+              },
             ),
           ],
           const SizedBox(height: 16),
@@ -428,6 +468,7 @@ class _SettingsPageState extends State<SettingsPage> {
     bool? micAutogain,
     int? micAutogainTargetDb,
     bool? pokeNotifications,
+    bool? chatNotifications,
     int? autoDownloadMaxMb,
     String? autoDownloadDir,
   }) {
@@ -445,6 +486,7 @@ class _SettingsPageState extends State<SettingsPage> {
       micAutogain: micAutogain ?? s.micAutogain,
       micAutogainTargetDb: micAutogainTargetDb ?? s.micAutogainTargetDb,
       pokeNotifications: pokeNotifications ?? s.pokeNotifications,
+      chatNotifications: chatNotifications ?? s.chatNotifications,
       autoDownloadMaxMb: autoDownloadMaxMb ?? s.autoDownloadMaxMb,
       autoDownloadDir: autoDownloadDir ?? s.autoDownloadDir,
     );

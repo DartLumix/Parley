@@ -287,6 +287,7 @@ class _HomePageState extends State<HomePage> {
     micAutogain: false,
     micAutogainTargetDb: -18,
     pokeNotifications: false,
+    chatNotifications: true,
     autoDownloadMaxMb: 0,
     autoDownloadDir: '',
   );
@@ -1500,6 +1501,7 @@ class _HomePageState extends State<HomePage> {
         micAutogain: _settings.micAutogain,
         micAutogainTargetDb: _settings.micAutogainTargetDb,
         pokeNotifications: _settings.pokeNotifications,
+        chatNotifications: _settings.chatNotifications,
         autoDownloadMaxMb: _settings.autoDownloadMaxMb,
         autoDownloadDir: _settings.autoDownloadDir,
       ),
@@ -1574,6 +1576,7 @@ class _HomePageState extends State<HomePage> {
             micAutogain: _settings.micAutogain,
             micAutogainTargetDb: _settings.micAutogainTargetDb,
             pokeNotifications: _settings.pokeNotifications,
+            chatNotifications: _settings.chatNotifications,
             autoDownloadMaxMb: _settings.autoDownloadMaxMb,
             autoDownloadDir: _settings.autoDownloadDir,
           ),
@@ -1864,10 +1867,16 @@ class _HomePageState extends State<HomePage> {
   static bool _isHarnessNoise(String text) =>
       text.startsWith('PARLEY_LATENCY ') || text.startsWith('PARLEY_HELLO ');
 
-  void _ingestChat(Iterable<ChatEntry> rows, {required bool prepend}) {
+  /// Merge chat rows into the panel. Returns only the newly seen messages,
+  /// so a pin flip (same id) cannot trigger a chat notification and history
+  /// replay stays silent.
+  List<ChatEntry> _ingestChat(
+    Iterable<ChatEntry> rows, {
+    required bool prepend,
+  }) {
     final clean = rows.where((m) => !_isHarnessNoise(m.text)).toList();
-    if (clean.isEmpty) return;
     final fresh = <ChatEntry>[];
+    if (clean.isEmpty) return fresh;
     setState(() {
       // A pin flip arrives as a ChatMessage with an existing id: replace
       // that row in place instead of appending a duplicate.
@@ -1891,6 +1900,32 @@ class _HomePageState extends State<HomePage> {
       }
     });
     if (fresh.isNotEmpty) _autoDownloadAttachments(fresh);
+    return fresh;
+  }
+
+  /// System-notification copies for live messages from other people. The
+  /// history replay and our own echoed messages never notify.
+  void _notifyChatMessages(Iterable<ChatEntry> fresh) {
+    if (!_settings.chatNotifications) return;
+    final me = _session?.userId;
+    for (final m in fresh) {
+      if (me != null && m.userId == me) continue;
+      final channel = _channels
+          .where((c) => c.id == m.channelId)
+          .map((c) => c.name)
+          .firstOrNull;
+      final from = m.username.trim().isNotEmpty
+          ? m.username
+          : _nameOf(m.userId);
+      unawaited(
+        showChatNotification(
+          from: from,
+          channel: channel,
+          text: m.text,
+          attachmentName: m.attachmentName,
+        ),
+      );
+    }
   }
 
   Future<void> _togglePin(ChatEntry message) async {
@@ -2039,7 +2074,8 @@ class _HomePageState extends State<HomePage> {
           );
         }
       case 'chat':
-        _ingestChat(ev.messages, prepend: false);
+        final fresh = _ingestChat(ev.messages, prepend: false);
+        _notifyChatMessages(fresh);
         _scrollChat();
       case 'history':
         // Newest-last batch: PREPEND so live messages append after it.
@@ -2305,6 +2341,11 @@ class _HomePageState extends State<HomePage> {
       // Voice starts on our own voice_state event, but the foreground
       // service must exist before Android can suspend the process.
       await AndroidPlatform.startVoiceService();
+      if (_settings.chatNotifications || _settings.pokeNotifications) {
+        // First chance to ask Android 13+ for notification permission;
+        // a refusal must not block voice or chat.
+        unawaited(requestSystemNotificationPermission());
+      }
     }
     // History preload for the joined channel (chat context).
     await fetchHistory(

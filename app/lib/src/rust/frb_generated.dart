@@ -2799,8 +2799,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   AppSettings dco_decode_app_settings(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 14)
-      throw Exception('unexpected arr length: expect 14 but see ${arr.length}');
+    if (arr.length != 15)
+      throw Exception('unexpected arr length: expect 15 but see ${arr.length}');
     return AppSettings(
       hwEncode: dco_decode_bool(arr[0]),
       showSharePreview: dco_decode_bool(arr[1]),
@@ -2814,8 +2814,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       micAutogain: dco_decode_bool(arr[9]),
       micAutogainTargetDb: dco_decode_i_32(arr[10]),
       pokeNotifications: dco_decode_bool(arr[11]),
-      autoDownloadMaxMb: dco_decode_u_32(arr[12]),
-      autoDownloadDir: dco_decode_String(arr[13]),
+      chatNotifications: dco_decode_bool(arr[12]),
+      autoDownloadMaxMb: dco_decode_u_32(arr[13]),
+      autoDownloadDir: dco_decode_String(arr[14]),
     );
   }
 
@@ -3418,6 +3419,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_micAutogain = sse_decode_bool(deserializer);
     var var_micAutogainTargetDb = sse_decode_i_32(deserializer);
     var var_pokeNotifications = sse_decode_bool(deserializer);
+    var var_chatNotifications = sse_decode_bool(deserializer);
     var var_autoDownloadMaxMb = sse_decode_u_32(deserializer);
     var var_autoDownloadDir = sse_decode_String(deserializer);
     return AppSettings(
@@ -3433,6 +3435,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       micAutogain: var_micAutogain,
       micAutogainTargetDb: var_micAutogainTargetDb,
       pokeNotifications: var_pokeNotifications,
+      chatNotifications: var_chatNotifications,
       autoDownloadMaxMb: var_autoDownloadMaxMb,
       autoDownloadDir: var_autoDownloadDir,
     );
@@ -4203,6 +4206,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_bool(self.micAutogain, serializer);
     sse_encode_i_32(self.micAutogainTargetDb, serializer);
     sse_encode_bool(self.pokeNotifications, serializer);
+    sse_encode_bool(self.chatNotifications, serializer);
     sse_encode_u_32(self.autoDownloadMaxMb, serializer);
     sse_encode_String(self.autoDownloadDir, serializer);
   }

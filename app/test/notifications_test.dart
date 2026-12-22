@@ -17,6 +17,31 @@ void main() {
     expect(pokeNotificationBody(channel: ''), 'Open Parley to poke back');
   });
 
+  test('a chat notification names the sender and previews the message', () {
+    expect(chatNotificationTitle('Alice'), 'Alice');
+    expect(chatNotificationTitle('  '), 'New chat message');
+    expect(
+      chatNotificationBody(text: 'hello\n  there', channel: 'Lounge'),
+      'Lounge: hello there',
+    );
+    expect(chatNotificationBody(text: 'hi'), 'hi');
+    expect(chatNotificationBody(text: 'hi', channel: ''), 'hi');
+  });
+
+  test('a chat file message is named instead of left empty', () {
+    expect(
+      chatNotificationBody(text: '', attachmentName: 'photo.png'),
+      'Sent a file: photo.png',
+    );
+    expect(
+      chatNotificationBody(text: '   ', channel: 'Lounge'),
+      'Lounge: New message',
+    );
+    final long = chatNotificationBody(text: 'x' * 400);
+    expect(long.length, lessThanOrEqualTo(180));
+    expect(long.endsWith('…'), isTrue);
+  });
+
   test('a new-audio-stream offer names the app', () {
     expect(
       shareAudioOfferTitle('Firefox'),

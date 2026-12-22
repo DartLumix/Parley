@@ -2629,6 +2629,7 @@ impl SseDecode for crate::api::settings::AppSettings {
         let mut var_micAutogain = <bool>::sse_decode(deserializer);
         let mut var_micAutogainTargetDb = <i32>::sse_decode(deserializer);
         let mut var_pokeNotifications = <bool>::sse_decode(deserializer);
+        let mut var_chatNotifications = <bool>::sse_decode(deserializer);
         let mut var_autoDownloadMaxMb = <u32>::sse_decode(deserializer);
         let mut var_autoDownloadDir = <String>::sse_decode(deserializer);
         return crate::api::settings::AppSettings {
@@ -2644,6 +2645,7 @@ impl SseDecode for crate::api::settings::AppSettings {
             mic_autogain: var_micAutogain,
             mic_autogain_target_db: var_micAutogainTargetDb,
             poke_notifications: var_pokeNotifications,
+            chat_notifications: var_chatNotifications,
             auto_download_max_mb: var_autoDownloadMaxMb,
             auto_download_dir: var_autoDownloadDir,
         };
@@ -3494,6 +3496,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::settings::AppSettings {
             self.mic_autogain.into_into_dart().into_dart(),
             self.mic_autogain_target_db.into_into_dart().into_dart(),
             self.poke_notifications.into_into_dart().into_dart(),
+            self.chat_notifications.into_into_dart().into_dart(),
             self.auto_download_max_mb.into_into_dart().into_dart(),
             self.auto_download_dir.into_into_dart().into_dart(),
         ]
@@ -4075,6 +4078,7 @@ impl SseEncode for crate::api::settings::AppSettings {
         <bool>::sse_encode(self.mic_autogain, serializer);
         <i32>::sse_encode(self.mic_autogain_target_db, serializer);
         <bool>::sse_encode(self.poke_notifications, serializer);
+        <bool>::sse_encode(self.chat_notifications, serializer);
         <u32>::sse_encode(self.auto_download_max_mb, serializer);
         <String>::sse_encode(self.auto_download_dir, serializer);
     }

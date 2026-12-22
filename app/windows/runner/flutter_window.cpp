@@ -129,7 +129,8 @@ bool FlutterWindow::OnCreate() {
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
         const bool offer = call.method_name() == "shareAudio";
-        if (call.method_name() != "notify" && !offer) {
+        if (call.method_name() != "notify" && call.method_name() != "chat" &&
+            !offer) {
           result->NotImplemented();
           return;
         }
