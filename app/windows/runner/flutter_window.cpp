@@ -92,8 +92,10 @@ int64_t MapInt(const flutter::EncodableMap& map, const char* key,
                int64_t fallback = 0) {
   const auto* value = FindKey(map, key);
   if (value == nullptr) return fallback;
-  if (const auto* small = std::get_if<int32_t>(value)) return *small;
-  if (const auto* large = std::get_if<int64_t>(value)) return *large;
+  // Not `small`/`large`: the Windows SDK (rpcndr.h, via windows.h) defines
+  // both as macros, so those names become `char` after preprocessing.
+  if (const auto* as_i32 = std::get_if<int32_t>(value)) return *as_i32;
+  if (const auto* as_i64 = std::get_if<int64_t>(value)) return *as_i64;
   return fallback;
 }
 
