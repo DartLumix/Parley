@@ -11,6 +11,24 @@
      other line is a paragraph, and **bold** markers and backticks are
      stripped. Emoji and plain Unicode (·, →, —) are fine.
 -->
+# Parley 0.6.4
+
+## Features
+- Stream Management: a stream già startata si può modificare i parametri e cambiare i toggle delle entry audio (re-fetchate irl). L'applicazione delle modifiche ha un renegotiate server-side che mantiene gli spettatori connessi e mantiene il keyframe pace. Per il primo minuto da inizio stream lo spawn di nuove entry audio vengono segnalate via notifica o snackbar per includerle rapidamente
+- Chat attachment preview: i file in chat vengono auto-scaricati sotto un threshold scelto nelle impostazioni. Nel caso di foto viene fatta la preview ingrandibile in chat e i video vengono aperti dall'app default. Si può decidere una destinazione per i download automatici
+- Notifiche chat: notifiche di sistema per i messaggi in chat
+- System tray: opt-in (sine Fladio sappiamo che non lo vuoi ma ci frega della tua opinione come Nico del golf). Ha le stesse funzioni di avere la finestra aperta comprese le modifiche alla stream
+- Shortcut: in mancanza del feedback dei due coglionazzi che le hanno chieste... per mo c'è muto, deafen, afk. (dovrebbero funzionare system-wide, ma ho seri dubbi su questa hole-in-one pazzesca)
+
+## Fixes
+
+- Fixato echo nella stream. MoQ tokenizza le app e anche se perde la entry non fa in nessun caso il Fallback al system device
+- FLADIOGELOTUAMADREPOLIOMELITE: controlla le impostazioni dell'app da sistema se ci sono robe su permessi, batteria, overlay ecc... (il fixabile è stato fixato, ergo: gira a 30FPS su un cazzo di core plus scassato)
+- Nicciola Torrente dovrebbe ora essere in grado di mostrare il suo bel faccino smonco alla plebe
+- Migliorie alla gestione dei dataframe audio e alla gestione degli orfani (quei figli di letteralmente puttane che non vogliono morire post-parto clandestino) [di sessione]
+- "*'Minor Fixes'*" [4500 righe... hehe]
+
+
 
 # Parley 0.6.3
 

@@ -3,6 +3,97 @@
 All notable changes are recorded here. Releases are tagged `vX.Y.Z`;
 `vX.Y.Z-rcN` tags are prereleases and are never marked latest.
 
+## [0.6.4] — 2026-12-22
+
+The release where a running share became something you can edit instead of
+restart. Chat files arrive on their own, the desktop got a tray dashboard
+and real keyboard shortcuts, and a full audit of the backend, the media
+path and the client bridge closed a long list of small holes. There is no
+protocol change: 0.6.4 is wire-compatible with 0.6.3, and every component
+can ship on its own.
+
+### Added
+
+- **Manage a live stream.** The bar's button becomes *Manage stream* while
+  you share. Resolution, frame rate, the audio switch and the audio app
+  list apply immediately: the encoder renegotiates at the new size and
+  rate with a fresh keyframe, watchers stay connected, and the audio taps
+  are reconciled in place. *Stop sharing* lives there too, and the app
+  list in both dialogs now refreshes about once a second, so an app that
+  starts playing after the dialog opened still shows up.
+- **Chat files download themselves.** Settings → *Chat files* sets a size
+  threshold and a download folder. Attachments below it are fetched as
+  soon as the message arrives. Images then show a thumbnail in the chat
+  and open in a zoomable in-app viewer; videos and other files open in
+  the system's default app. A complete copy is reused, and a same-named
+  file is never overwritten — it gets a suffix instead.
+- **Chat notifications.** A live message from someone else raises a system
+  notification (GNotification on Linux, a tray balloon on Windows, a
+  notification on Android). On by default, off behind Settings →
+  Notifications › *Chat notifications*; history replay and your own
+  messages never notify.
+- **Tray dashboard (opt-in).** Settings → *System tray* adds a desktop tray
+  icon whose menu mirrors the app: status, Audio (mute, deafen, AFK),
+  Sharing (screen, camera, manage, stop), Channels, Online with Poke and
+  Join, and Open Parley. Off by default; Android has no tray.
+- **Keyboard shortcuts (desktop, opt-in).** Settings → *Keyboard
+  shortcuts* binds *Toggle mute*, *Toggle deafen*, *Toggle AFK* and
+  *Close my stream*. Combos need Ctrl, Alt or Super plus a letter, digit,
+  F1–F12, arrow or navigation key, and overlaps are refused. They work
+  system-wide while Parley is open.
+
+### Changed
+
+- **Share audio follows the app, not a playback stream.** A selected app
+  that pauses or drops its node no longer falls back to the whole output:
+  the share keeps its other apps and re-attaches when that app plays
+  again. This is what removed the last path for a viewer to hear their
+  own voice through the app's audio sharing.
+- **For the first minute of a screen share**, a newly spawned app stream
+  that was not in the dialog raises an offer to include it — a
+  notification with an *Include* button on Linux, a balloon that includes
+  on click on Windows, and an in-app SnackBar where no system banner is
+  available.
+- **Linux cameras are found properly.** Every `/dev/video*` node is tried,
+  virtual cameras and high indices included, with UYVY, NV12/NV21,
+  YU12/YV12, RGB/BGR and GREY accepted when no YUYV mode works. The error
+  names each device and the formats it offers.
+- **A profile change reaches everyone at once** instead of on the next
+  session: the server looked the account up by its old username and kept
+  serving the stale row.
+- `rusqlite` 0.32 → 0.44 with bundled SQLite, so the server carries a
+  current engine without depending on the host's library.
+
+### Fixed
+
+- **Audio.** The jitter estimate is a real inter-arrival estimator that
+  resets and clamps instead of drifting; packet loss concealment produces
+  exactly one 20 ms frame and no longer returns nothing for an empty
+  packet; a corrupt packet is concealed rather than passed on; the loss
+  hint is clamped; and a 48 kHz device that cannot open the requested
+  channel count now uses an alternate count, preferring the same one.
+- **Video.** The decoder resets to a keyframe on both paths, the assembler
+  can require a keyframe, capture timestamps and fps duration follow the
+  capture clock, writers wake on shutdown, room subscriber generations
+  are guarded, and a dead or empty reader retries instead of going quiet.
+- **Server.** Sessions expire after 30 days consistently on verify and
+  purge; username and password rules are checked in one place; sound
+  revisions are monotonic through a new table and migration; a deleted
+  author no longer breaks history, pins or joins; sorts are deterministic;
+  the profile password check uses the user id; avatars are checked against
+  their declared type by magic bytes; handshakes time out after 10 s;
+  connections close gracefully and bounded, so `AuthDenied` reaches the
+  client; oversized media datagrams are dropped; empty attachments are
+  refused; a short blob read is an error, not a truncated file.
+- **Client.** IPv6 servers bind correctly, the certificate pin rewrite is
+  atomic, QUIC connect and the auth reply have timeouts, chat downloads
+  land through a temp file and rename with a read timeout, the sound cache
+  publishes atomically under a 1 MB cap, and a failed voice enable cleans
+  up its subscriber, sender map and share channel.
+- **Android.** A MediaCodec share releases its resources and falls back
+  safely instead of dying, and the encoder no longer keeps a stale output
+  buffer around; a low-end device holds 30 fps again.
+
 ## [0.6.3] — 2026-11-22
 
 A client reliability release. Desktop poke notifications and a built-in
