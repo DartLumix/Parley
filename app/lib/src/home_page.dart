@@ -220,6 +220,38 @@ class _HomePageState extends State<HomePage> {
   // What the running share is showing, so the status line and the end
   // handler do not have to guess from the stream.
   bool _shareIsCamera = false;
+  // Live settings of the running share, shown and edited by the manage
+  // dialog. Every change goes through `updateScreenShare`; the broadcast
+  // and capture session are never restarted.
+  int _shareHeight = 0;
+  int _shareFps = 0;
+  bool _shareCameraOverlay = false;
+  bool _shareAudioOn = false;
+  Set<String> _shareAudioKeys = {};
+  // Published to an open manage dialog so an include action taken from a
+  // notification is reflected in its switches and checkboxes, and a
+  // later dialog edit builds on the same selection.
+  final ValueNotifier<ShareAudioState> _shareAudioState = ValueNotifier((
+    audio: false,
+    keys: {},
+  ));
+  void _publishShareAudioState() {
+    _shareAudioState.value = (
+      audio: _shareAudioOn,
+      keys: {..._shareAudioKeys},
+    );
+  }
+
+  // Every app key seen when the share started (or since): only a key
+  // outside this set is a newly spawned stream worth offering to include.
+  // `_shareAudioOffered` limits each such offer to one notification.
+  final Set<String> _shareAudioKnown = {};
+  final Set<String> _shareAudioOffered = {};
+  Timer? _shareAudioWatch;
+  DateTime? _shareAudioWatchUntil;
+  bool _shareAudioPolling = false;
+  bool _manageShareOpen = false;
+  Future<void> _shareUpdateQueue = Future<void>.value();
   bool _hwEncodeSupported = false;
   bool _cameraShareSupported = false;
   // False in builds without the capture backend: viewing shares still
@@ -279,6 +311,21 @@ class _HomePageState extends State<HomePage> {
       }
       return null;
     });
+    // A desktop notification's action (the "Include" button on Linux, a
+    // click on the Windows balloon) arrives here as an `action` call. A
+    // share-audio offer includes that stream in the running share.
+    notificationsChannel.setMethodCallHandler((call) async {
+      if (call.method == 'action') {
+        final args = call.arguments;
+        if (args is Map && args['action'] == 'includeShareAudio') {
+          final key = args['key'];
+          if (key is String && key.isNotEmpty) {
+            await _includeShareAudioKey(key);
+          }
+        }
+      }
+      return null;
+    });
     _liveness = Timer.periodic(
       const Duration(seconds: 1),
       (_) => _checkAlive(),
@@ -332,6 +379,9 @@ class _HomePageState extends State<HomePage> {
     // next launch reconnect on its own. The QUIC connection dies with the
     // process either way; only the Disconnect button forgets the login.
     windowChannel.setMethodCallHandler(null);
+    notificationsChannel.setMethodCallHandler(null);
+    _clearShareSettings(publish: false);
+    _shareAudioState.dispose();
     _liveness.cancel();
     _meter?.cancel();
     _events?.cancel();
@@ -610,6 +660,7 @@ class _HomePageState extends State<HomePage> {
   void _handleClosed() {
     _events?.cancel();
     _events = null;
+    _clearShareSettings();
     setState(() {
       _session = null;
       // Not signed out: the saved token is what lets the Reconnect button
@@ -1501,8 +1552,21 @@ class _HomePageState extends State<HomePage> {
         ),
       );
     }
+    // Remember the chosen live settings now: the manage dialog can open as
+    // soon as share_started arrives, and the watcher needs the set of apps
+    // the dialog already showed (so an unchecked app is not "new").
+    _shareIsCamera = options.camera;
+    _shareHeight = options.height;
+    _shareFps = options.fps;
+    _shareCameraOverlay = options.cameraOverlay;
+    _shareAudioOn = options.audio;
+    _shareAudioKeys = {...options.audioPlayers};
+    _shareAudioKnown
+      ..clear()
+      ..addAll(options.audioKnown.map((p) => p.key));
+    _shareAudioOffered.clear();
+    _publishShareAudioState();
     try {
-      _shareIsCamera = options.camera;
       await startScreenShare(
         sessionId: session.sessionId,
         maxHeight: options.height,
@@ -1526,7 +1590,212 @@ class _HomePageState extends State<HomePage> {
           stopScreenShare(sessionId: session.sessionId);
         } catch (_) {}
       }
+      _clearShareSettings();
+      _shareIsCamera = false;
       setState(() => _status = 'share failed: $e');
+    }
+  }
+
+  /// Stop the running share and forget its live settings/watcher.
+  void _clearShareSettings({bool publish = true}) {
+    _shareAudioWatch?.cancel();
+    _shareAudioWatch = null;
+    _shareAudioWatchUntil = null;
+    _shareAudioPolling = false;
+    _shareAudioOn = false;
+    _shareAudioKeys = {};
+    _shareAudioKnown.clear();
+    _shareAudioOffered.clear();
+    if (publish) _publishShareAudioState();
+  }
+
+  /// Push a manage-dialog change to the running share. Calls are queued so
+  /// two quick edits apply in the order the user made them, and the latest
+  /// selection always wins. The returned future reports only this edit.
+  Future<void> _applyShareSettings({
+    int? height,
+    int? fps,
+    bool? audio,
+    Iterable<String>? keys,
+  }) {
+    final session = _session;
+    if (session == null || !_sharing) {
+      return Future<void>.error('no active share');
+    }
+    final h = height ?? _shareHeight;
+    final f = fps ?? _shareFps;
+    final on = audio ?? _shareAudioOn;
+    final selected = keys == null
+        ? _shareAudioKeys.toList(growable: false)
+        : keys.toList(growable: false);
+    setState(() {
+      _shareHeight = h;
+      _shareFps = f;
+      _shareAudioOn = on;
+      // Turning audio off sends an empty capture list, but the dialog's
+      // checked apps are still the user's selection: keep them so turning
+      // audio back on (here or from a notification include) restores them.
+      if (keys != null && (on || selected.isNotEmpty)) {
+        _shareAudioKeys = selected.toSet();
+      }
+    });
+    _publishShareAudioState();
+    // An app picked in the manage dialog was seen; the watcher must not
+    // offer it as a new stream a second time.
+    if (keys != null) _shareAudioKnown.addAll(selected);
+    final completer = Completer<void>();
+    _shareUpdateQueue = _shareUpdateQueue.then((_) async {
+      try {
+        await updateScreenShare(
+          sessionId: session.sessionId,
+          maxHeight: h,
+          maxFps: f,
+          audioEnabled: on,
+          audioPlayers: selected,
+        );
+        if (!completer.isCompleted) completer.complete();
+      } catch (e, st) {
+        if (!completer.isCompleted) completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  /// Include one newly spawned app stream in the running share (from the
+  /// notification's action or the in-app fallback).
+  Future<void> _includeShareAudioKey(String key) async {
+    if (!mounted || !_sharing || _shareIsCamera) return;
+    _shareAudioKnown.add(key);
+    if (_shareAudioOn && _shareAudioKeys.contains(key)) return;
+    _shareAudioOn = true;
+    _shareAudioKeys = {..._shareAudioKeys, key};
+    try {
+      await _applyShareSettings(
+        audio: _shareAudioOn,
+        keys: _shareAudioKeys.toList(growable: false),
+      );
+      if (mounted) setState(() => _status = 'audio added to the stream');
+    } catch (e) {
+      if (mounted) setState(() => _status = 'could not add audio: $e');
+    }
+  }
+
+  /// Offer to include one newly spawned stream. A desktop notification
+  /// carries a real action button on Linux (clicking the Windows balloon
+  /// is its action); when no banner was shown, an in-app SnackBar offers
+  /// the same action.
+  Future<void> _offerShareAudio(ShareAudioPlayer player) async {
+    final shown = await showShareAudioOfferNotification(
+      key: player.key,
+      app: player.app,
+      description: player.description,
+    );
+    if (!mounted || !_sharing) return;
+    if (!shown) {
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      if (messenger == null) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(shareAudioOfferBody(player.app, player.description)),
+          action: SnackBarAction(
+            label: 'Include',
+            onPressed: () => unawaited(_includeShareAudioKey(player.key)),
+          ),
+        ),
+      );
+    }
+  }
+
+  /// Watch the audio graph for one minute after a screen share starts: an
+  /// app key that was not in the dialog appears → offer to include it.
+  /// This works even when share audio started off (the dialog had nothing
+  /// to select): including the offer turns share audio on with that app.
+  void _startShareAudioWatch() {
+    _shareAudioWatch?.cancel();
+    _shareAudioWatch = null;
+    _shareAudioPolling = false;
+    _shareAudioOffered.clear();
+    if (AndroidPlatform.supported || _shareIsCamera) return;
+    _shareAudioWatchUntil = DateTime.now().add(const Duration(seconds: 60));
+    _shareAudioWatch = Timer.periodic(shareAudioRefreshInterval, (_) {
+      final until = _shareAudioWatchUntil;
+      if (!_sharing || until == null || DateTime.now().isAfter(until)) {
+        _shareAudioWatch?.cancel();
+        _shareAudioWatch = null;
+        return;
+      }
+      unawaited(_pollShareAudioWatch());
+    });
+  }
+
+  Future<void> _pollShareAudioWatch() async {
+    if (_shareAudioPolling || !_sharing || _shareIsCamera) return;
+    _shareAudioPolling = true;
+    try {
+      final players = await listShareAudioPlayers();
+      if (!mounted || !_sharing || _shareIsCamera) return;
+      final fresh = <ShareAudioPlayer>[];
+      for (final p in players) {
+        if (_shareAudioKnown.add(p.key)) fresh.add(p);
+      }
+      if (fresh.isEmpty) return;
+      for (final p in fresh) {
+        if (_shareAudioKeys.contains(p.key)) continue;
+        if (!_shareAudioOffered.add(p.key)) continue;
+        await _offerShareAudio(p);
+      }
+    } catch (_) {
+      // A failed poll keeps the known set; the next tick retries.
+    } finally {
+      _shareAudioPolling = false;
+    }
+  }
+
+  /// Open the manage dialog for the running share. All edits apply live
+  /// through `updateScreenShare`; Stop lives inside the dialog.
+  Future<void> _manageShare() async {
+    final session = _session;
+    if (session == null || !_sharing || _manageShareOpen) return;
+    _manageShareOpen = true;
+    try {
+      List<ShareAudioPlayer> players = const [];
+      try {
+        players = await listShareAudioPlayers();
+      } catch (_) {}
+      if (!mounted ||
+          _session?.sessionId != session.sessionId ||
+          !_sharing) {
+        return;
+      }
+      final camera = _shareIsCamera;
+      await showManageShareDialog(
+        context,
+        settings: (
+          height: _shareHeight,
+          fps: _shareFps,
+          audio: _shareAudioOn,
+          audioPlayers: {..._shareAudioKeys},
+          camera: camera,
+          cameraOverlay: !camera && _shareCameraOverlay,
+        ),
+        players: players,
+        audioSupported: !AndroidPlatform.supported && !camera,
+        audioState: _shareAudioState,
+        onChanged: ({
+          required int height,
+          required int fps,
+          required bool audio,
+          required List<String> audioPlayers,
+        }) => _applyShareSettings(
+          height: height,
+          fps: fps,
+          audio: audio,
+          keys: audioPlayers,
+        ),
+        onStop: () => unawaited(_stopShare()),
+      );
+    } finally {
+      _manageShareOpen = false;
     }
   }
 
@@ -1929,14 +2198,17 @@ class _HomePageState extends State<HomePage> {
           // who never shares never pays for it.
           if (_settings.showSharePreview) _loadPreview();
           _loadShareStats();
+          _startShareAudioWatch();
         }
       case 'share_ended':
         if (mounted) {
           final ownFullscreen = _fullscreen == _session?.mediaId;
+          _clearShareSettings();
           setState(() {
             _sharing = false;
             _shareIsCamera = false;
             _shareStats = null;
+            _shareCameraOverlay = false;
             _watched.remove(_session?.mediaId);
             if (ownFullscreen) _fullscreen = null;
           });
@@ -1951,10 +2223,12 @@ class _HomePageState extends State<HomePage> {
       case 'share_failed':
         if (mounted) {
           final ownFullscreen = _fullscreen == _session?.mediaId;
+          _clearShareSettings();
           setState(() {
             _sharing = false;
             _shareIsCamera = false;
             _shareStats = null;
+            _shareCameraOverlay = false;
             _watched.remove(_session?.mediaId);
             if (ownFullscreen) _fullscreen = null;
           });
@@ -3517,13 +3791,13 @@ class _HomePageState extends State<HomePage> {
               ),
               TextButton.icon(
                 onPressed: inVoice
-                    ? (_sharing ? _stopShare : _startShare)
+                    ? (_sharing ? _manageShare : _startShare)
                     : null,
                 icon: Icon(
-                  _sharing ? Icons.stop_screen_share : Icons.screen_share,
+                  _sharing ? Icons.tune : Icons.screen_share,
                   size: 20,
                 ),
-                label: Text(_sharing ? 'Stop sharing' : 'Share screen'),
+                label: Text(_sharing ? 'Manage stream' : 'Share screen'),
               ),
               if (AndroidPlatform.supported && _sharing && _shareIsCamera)
                 Tooltip(

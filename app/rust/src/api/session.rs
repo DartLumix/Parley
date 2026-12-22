@@ -2535,7 +2535,7 @@ pub fn start_screen_share(
     _max_height: u32,
     _max_fps: u32,
     _share_audio: bool,
-    _audio_players: Vec<u32>,
+    _audio_players: Vec<String>,
     _camera: bool,
     _camera_overlay: bool,
 ) -> Result<(), String> {
@@ -2547,25 +2547,27 @@ pub fn start_screen_share(
 /// upscaled, never sped up). A cap the running encoder cannot honour
 /// is not an error: the share still starts, just larger or faster.
 ///
-/// Audio: `share_audio` off ⇒ no audio tap at all. On with
-/// `audio_players` empty ⇒ the whole default output (echo guard runs).
-/// On with ids ⇒ exactly those applications: PipeWire node ids on
-/// Linux, process ids on Windows (both come from
-/// `list_share_audio_players`). This app's own voice can never appear
-/// in that capture.
+/// Audio: `audio_players` are application keys from
+/// `list_share_audio_players` (an empty list is silence, never the whole
+/// output). A desktop screen share always installs the per-app tap and
+/// audio track — silent while `share_audio` is off or no app is selected —
+/// so `update_screen_share` can enable audio or add an app mid-share.
+/// The capture locks onto those apps and never falls back to a system
+/// device; Parley's own voice is filtered out at the source. A camera
+/// share is video-only.
 #[cfg(feature = "screen-capture")]
 pub fn start_screen_share(
     session_id: u32,
     max_height: u32,
     max_fps: u32,
     share_audio: bool,
-    audio_players: Vec<u32>,
+    audio_players: Vec<String>,
     camera: bool,
     camera_overlay: bool,
 ) -> Result<(), String> {
-    // Android takes the video-only branch below; the desktop audio tap is
-    // compiled out there, so keep these parameters explicitly used.
-    #[cfg(target_os = "android")]
+    // Without the desktop audio build there is no tap to configure (Android
+    // is video-only); keep the audio parameters explicitly used.
+    #[cfg(not(all(feature = "audio-device", not(target_os = "android"))))]
     let _ = (share_audio, audio_players);
     // The own-share card reads the NEW share's shape, not the last one's
     // while the source picker is still open.
@@ -2625,39 +2627,29 @@ pub fn start_screen_share(
                 feature = "screen-capture",
                 not(target_os = "android")
             ))]
-            let (audio, sys_rx) = if !share_audio {
+            let (audio, sys_rx) = if camera {
+                // A camera share is video-only: no audio track, no mux.
                 (None, None)
-            } else if audio_players.is_empty() {
-                // Whole-output tap: the system mix enters RAW and leaves
-                // the echo filter with our own playback subtracted, then
-                // reaches the mux. Two bounded channels:
-                // the capture thread never blocks, and a canceller-init
-                // failure degrades to a pass-through instead of silence.
-                let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(8);
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(8);
-                parley_client::share_echo::spawn_filter(raw_rx, tx.clone());
-                (
-                    Some(parley_client::screen::ShareAudioTap {
-                        source: parley_client::screen::ShareAudio::Output,
-                        tx: raw_tx,
-                    }),
-                    Some(rx),
-                )
             } else {
-                // Per-application tap: no guard. The capture never holds
-                // our playback, so subtracting would only risk eating
-                // audio that belongs to the selected app.
+                // Per-application tap, always installed for a screen
+                // share: the audio track and mux run from the start
+                // (silence while off) so `update_screen_share` can
+                // enable audio or add streams mid-share without touching
+                // the broadcast. The capture locks onto these app keys
+                // and never falls back to the whole output, so Parley's
+                // own voice can never be captured.
                 println!(
-                    "share-audio: capturing {} selected app(s): {:?}",
+                    "share-audio: {} selected app(s): {:?} (enabled: {share_audio})",
                     audio_players.len(),
                     audio_players
                 );
+                let selection = Arc::new(Mutex::new(parley_client::screen::ShareAudioSelection {
+                    enabled: share_audio,
+                    keys: audio_players.clone(),
+                }));
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(8);
                 (
-                    Some(parley_client::screen::ShareAudioTap {
-                        source: parley_client::screen::ShareAudio::Players(audio_players),
-                        tx,
-                    }),
+                    Some(parley_client::screen::ShareAudioTap::players(tx, selection)),
                     Some(rx),
                 )
             };
@@ -2843,6 +2835,50 @@ pub fn stop_screen_share(session_id: u32) -> Result<(), String> {
         }
         None => Err("no active share".to_string()),
     }
+}
+
+/// Change a running share's settings without stopping it. The video
+/// caps are picked up by the encoder on its next frame (new size/rate,
+/// fresh IDR, watchers stay connected). `audio_enabled` / `audio_players`
+/// (application keys from `list_share_audio_players`) replace the live
+/// app-audio selection; the audio capture reconciles its per-app taps
+/// against it. A camera share has no audio selection — the audio
+/// arguments are ignored there.
+#[cfg(not(feature = "screen-capture"))]
+pub fn update_screen_share(
+    _session_id: u32,
+    _max_height: u32,
+    _max_fps: u32,
+    _audio_enabled: bool,
+    _audio_players: Vec<String>,
+) -> Result<(), String> {
+    Err("screen-capture feature off".into())
+}
+
+/// Real impl — see the stub above.
+#[cfg(feature = "screen-capture")]
+pub fn update_screen_share(
+    session_id: u32,
+    max_height: u32,
+    max_fps: u32,
+    audio_enabled: bool,
+    audio_players: Vec<String>,
+) -> Result<(), String> {
+    let ctrl = {
+        let sessions = SESSIONS.lock().unwrap();
+        let s = sessions
+            .get(&session_id)
+            .ok_or(format!("no session {session_id}"))?;
+        let ctrl = s.share_ctrl.lock().unwrap().clone();
+        ctrl
+    }
+    .ok_or_else(|| "no active share".to_string())?;
+    ctrl.set_video_caps(
+        (max_height > 0).then_some(max_height),
+        (max_fps > 0).then(|| f64::from(max_fps)),
+    );
+    ctrl.set_share_audio(audio_enabled, audio_players);
+    Ok(())
 }
 
 /// Poke a fresh keyframe for a newly joined viewer (the terminal

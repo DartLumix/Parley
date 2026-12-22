@@ -16,4 +16,24 @@ void main() {
     expect(pokeNotificationBody(), 'Open Parley to poke back');
     expect(pokeNotificationBody(channel: ''), 'Open Parley to poke back');
   });
+
+  test('a new-audio-stream offer names the app', () {
+    expect(
+      shareAudioOfferTitle('Firefox'),
+      'Include Firefox audio in your stream?',
+    );
+    expect(
+      shareAudioOfferBody('Firefox', 'Firefox audio'),
+      'Firefox (Firefox audio) started playing. Include it in the current '
+          'stream?',
+    );
+    expect(
+      shareAudioOfferBody('Spotify'),
+      'Spotify started playing. Include it in the current stream?',
+    );
+    expect(
+      shareAudioOfferBody('Spotify', 'spotify'),
+      'Spotify started playing. Include it in the current stream?',
+    );
+  });
 }

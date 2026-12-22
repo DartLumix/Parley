@@ -35,13 +35,23 @@ class FlutterWindow : public Win32Window {
 
   // The Dart side's `parley/notifications` channel. A Win32 app without
   // an MSIX identity can only raise a notification-area balloon, which
-  // needs a tray icon: one is added on the first poke notification and
+  // needs a tray icon: one is added on the first notification and
   // kept (clicking it restores the window), then removed with the process.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       notifications_channel_;
   NOTIFYICONDATAW tray_icon_{};
   bool tray_icon_added_ = false;
-  void ShowNotification(const std::wstring& title, const std::wstring& body);
+  bool ShowNotification(const std::wstring& title, const std::wstring& body);
+
+  // A balloon has no action button, so a share-audio offer turns the
+  // balloon click itself into the "Include" action: these hold the offer
+  // Dart sent with the balloon, and a click sends it back as an
+  // `action` method call (the Dart side's shared action handler).
+  std::string pending_notification_action_;
+  std::string pending_notification_key_;
+  std::string pending_notification_app_;
+  void ClearPendingNotificationAction();
+  void InvokeNotificationAction();
 
   // Borderless fullscreen state, restored exactly on exit.
   bool fullscreen_ = false;

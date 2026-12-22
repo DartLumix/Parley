@@ -21,7 +21,8 @@ and MoQ media on 4445.
 | AEC/NS (WebRTC APM; AEC3 port on Windows), per-user volume, music channels | shipping | synthetic-echo test (>10 dB), by-ear A/B; mixer tests for account/device gain mapping |
 | MoQ media plane: authenticated relay, room broadcast, screen/camera/share audio | shipping | protocol/transport tests; live two-machine LAN run; server logs show the audio and video tracks and subscriptions |
 | Screen share: portal capture (Linux), WGC (Windows), MediaProjection (Android) | shipping | core video/MoQ tests; Linux live run; Windows cross-target build; Android release build |
-| Share audio: default output or exactly the picked apps (Linux/Windows) | shipping | PipeWire and WASAPI capture tests; live Linux two-machine receiver run |
+| Share audio: exactly the picked apps, locked by app key with no whole-output fallback (Linux/Windows); live list in the pre-share and manage dialogs; whole-output only on the CLI with the echo guard | shipping | pure tests for Parley filtering, app-key selection/DONT_RECONNECT and feed mixing; widget tests for live list/manage dialog; live Linux two-machine receiver run still manual |
+| Manage-stream dialog (live resolution/fps/audio changes) and new-stream notification offer (Linux button, Windows balloon click, SnackBar fallback) | shipping | Rust unit tests, Dart widget tests, Linux native CMake build; native notification actions and live seamless renegotiation compile-checked only, not run on a live desktop in CI |
 | Hardware encode: VA-API Linux, Media Foundation Windows, MediaCodec Android | shipping | VAAPI keyframe/rate tests; platform backend unit tests; Windows and Android release builds |
 | Hardware decode: VA-API, Media Foundation, MediaCodec with software fallback | shipping | backend round-trip tests; Linux hardware stream run; cross-target builds |
 | Adaptive publisher: capped VBR, 2 s IDR, FPS-first two-stage, snap-back | shipping | `parley-core` controller tests; live 1080p/30 screen share |
@@ -40,12 +41,16 @@ longer scale with the number or resolution of shares.
 
 ## Limits and unverified things
 
-- **Desktop poke banners are native to each runner.** Linux uses
+- **Desktop notifications are native to each runner.** Linux uses
   GNotification, so the desktop's notification service draws, stores and
-  routes a click; Windows uses a notification-area balloon, which Windows
-  11 shows as a transient banner rather than keeping it in the notification
-  centre (a real toast needs an MSIX identity the zip does not have).
-  Android keeps the in-app notice and does not offer the switch.
+  routes a click; the share-audio offer carries an *Include* action button.
+  Windows uses a notification-area balloon, which Windows 11 shows as a
+  transient banner rather than keeping it in the notification centre (a
+  real toast needs an MSIX identity the zip does not have); balloons cannot
+  carry buttons, so clicking the balloon is the include action. Both
+  runners' action callbacks are compile-checked only, not run live in CI.
+  Android keeps the in-app notice and does not offer the switch or share
+  audio.
 - **Linux is the reference client.** The live two-machine media runs in
   this repository use Linux on both ends. Windows is verified by the
   cross-target build and unit tests; Android by the release build and

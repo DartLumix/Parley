@@ -151,11 +151,14 @@ The second desktop target builds `audio-device` (WASAPI), `video` and
   Enabling `aec` and `aec-rust` together is a compile error, so a build
   cannot compile one and silently run the other.
 - **`screen-capture`** — one feature, two backends, chosen by target.
-  Linux is the portal + PipeWire path and the `stream.capture.sink`
-  share-audio tap. Windows is Windows Graphics Capture (system picker,
-  BGRA frames, 1 Hz keepalive for a still desktop) with WASAPI
-  loopback for share audio (default render device, or one process
-  loopback client per selected app — Windows 10 2004+).
+  Linux is the portal + PipeWire path; app share audio uses one
+  `DONT_RECONNECT` capture stream per selected app node (locked by app
+  key, reconciled live, never the default sink). Windows is Windows
+  Graphics Capture (system picker, BGRA frames, 1 Hz keepalive for a
+  still desktop) with WASAPI process loopback for share audio: one
+  client per selected app PID, reconciled live (Windows 10 2004+). The
+  CLI's `--share-audio` keeps the whole-output loopback tap with the
+  echo guard; the app never uses it.
   `screen_share_supported()` is therefore true on both desktop targets;
   the flag still exists for builds that leave the feature out. Watching
   shares is `video`, a separate feature.

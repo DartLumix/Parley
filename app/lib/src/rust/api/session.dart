@@ -417,18 +417,20 @@ Future<bool> cameraShareSupported() =>
 /// upscaled, never sped up). A cap the running encoder cannot honour
 /// is not an error: the share still starts, just larger or faster.
 ///
-/// Audio: `share_audio` off ⇒ no audio tap at all. On with
-/// `audio_players` empty ⇒ the whole default output (echo guard runs).
-/// On with ids ⇒ exactly those applications: PipeWire node ids on
-/// Linux, process ids on Windows (both come from
-/// `list_share_audio_players`). This app's own voice can never appear
-/// in that capture.
+/// Audio: `audio_players` are application keys from
+/// `list_share_audio_players` (an empty list is silence, never the whole
+/// output). A desktop screen share always installs the per-app tap and
+/// audio track — silent while `share_audio` is off or no app is selected —
+/// so `update_screen_share` can enable audio or add an app mid-share.
+/// The capture locks onto those apps and never falls back to a system
+/// device; Parley's own voice is filtered out at the source. A camera
+/// share is video-only.
 Future<void> startScreenShare({
   required int sessionId,
   required int maxHeight,
   required int maxFps,
   required bool shareAudio,
-  required List<int> audioPlayers,
+  required List<String> audioPlayers,
   required bool camera,
   required bool cameraOverlay,
 }) => RustLib.instance.api.crateApiSessionStartScreenShare(
@@ -444,6 +446,21 @@ Future<void> startScreenShare({
 /// Real impl — see the stub above.
 Future<void> stopScreenShare({required int sessionId}) =>
     RustLib.instance.api.crateApiSessionStopScreenShare(sessionId: sessionId);
+
+/// Real impl — see the stub above.
+Future<void> updateScreenShare({
+  required int sessionId,
+  required int maxHeight,
+  required int maxFps,
+  required bool audioEnabled,
+  required List<String> audioPlayers,
+}) => RustLib.instance.api.crateApiSessionUpdateScreenShare(
+  sessionId: sessionId,
+  maxHeight: maxHeight,
+  maxFps: maxFps,
+  audioEnabled: audioEnabled,
+  audioPlayers: audioPlayers,
+);
 
 /// Real impl — see the stub above.
 Future<void> pokeShareKeyframe({required int sessionId}) =>

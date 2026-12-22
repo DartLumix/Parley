@@ -33,8 +33,8 @@ use v4l::prelude::{Device, MmapStream};
 use v4l::video::Capture;
 
 use super::{
-    CameraOverlay, PreviewSink, ShareController, ShareHandle, ShareOptions, ToEncoder,
-    encoder_thread,
+    CameraOverlay, PreviewSink, ShareController, ShareControls, ShareHandle, ShareOptions,
+    ToEncoder, encoder_thread,
 };
 use crate::ShareEvent;
 
@@ -311,6 +311,8 @@ pub async fn start_camera(
     let (die_tx, mut die_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
+    let controls = ShareControls::new(&options, None);
+    let controls_for_encoder = controls.clone();
     let enc_handle = std::thread::Builder::new()
         .name("parley-camera-encode".into())
         .spawn(move || {
@@ -324,6 +326,7 @@ pub async fn start_camera(
                 capture_drops,
                 die_tx,
                 options,
+                controls_for_encoder,
                 None,
                 preview,
                 moq,
@@ -367,7 +370,7 @@ pub async fn start_camera(
         let _ = events_for_task.send(ShareEvent::Ended { external: false });
     });
 
-    Ok((handle, ShareController { stop_tx }))
+    Ok((handle, ShareController { stop_tx, controls }))
 }
 
 #[cfg(test)]

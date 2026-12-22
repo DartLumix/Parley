@@ -269,6 +269,13 @@ pub struct AudioPlayer {
     /// Windows (WASAPI process loopback). Unique even when two clients
     /// share a name, which is why the target is an id and not a name.
     pub id: u32,
+    /// Stable identity of the application behind this playback stream.
+    /// The share selects by THIS, not by the transient node id: when the
+    /// app's audio node disappears (a paused browser, a game that splits
+    /// its soundtrack) the selection stays and the capture re-attaches
+    /// when the app creates a node again. Linux groups one app's streams
+    /// under one key; Windows uses the process id.
+    pub key: String,
     /// Platform node/process name, for logs (not unique: see `id`).
     pub name: String,
     /// What the picker shows: `application.name` on Linux (falling back
@@ -285,17 +292,52 @@ pub struct AudioPlayer {
 pub enum ShareAudio {
     /// The default output: everything this machine plays (the PipeWire
     /// monitor on Linux, WASAPI render loopback on Windows), Parley
-    /// included — the caller must run the echo guard.
+    /// included — the CLI builds use this with the echo guard. The
+    /// Flutter app never does: it always selects application keys.
     Output,
-    /// Exactly these application nodes (`AudioPlayer::id`), mixed.
-    Players(Vec<u32>),
+    /// Applications from the live selection (`ShareAudioTap::selection`),
+    /// locked by [`AudioPlayer::key`]. Parley's own node is never
+    /// captured, and there is no whole-output fallback.
+    Players,
 }
 
-/// A share's audio tap: the source, and the channel the mux drains.
+/// The app-audio selection of a running share: on/off plus the stable
+/// application keys to capture. Shared between the bridge (which edits
+/// it from the manage-stream dialog) and the audio capture thread (which
+/// reconciles its per-app taps against it while the share runs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareAudioSelection {
+    pub enabled: bool,
+    pub keys: Vec<String>,
+}
+
+/// A share's audio tap: the source, the channel the mux drains, and
+/// (for `Players`) the live selection the capture thread follows.
 /// Dropping the sender is what tells the mux the share's audio ended.
 pub struct ShareAudioTap {
     pub source: ShareAudio,
     pub tx: SyncSender<Vec<f32>>,
+    pub selection: Arc<Mutex<ShareAudioSelection>>,
+}
+
+impl ShareAudioTap {
+    /// Whole-output tap (the CLI's `--share-audio`, echo-guarded).
+    pub fn output(tx: SyncSender<Vec<f32>>) -> Self {
+        Self {
+            source: ShareAudio::Output,
+            tx,
+            selection: Arc::new(Mutex::new(ShareAudioSelection::default())),
+        }
+    }
+
+    /// Per-application tap: captures whatever `selection` names, live.
+    pub fn players(tx: SyncSender<Vec<f32>>, selection: Arc<Mutex<ShareAudioSelection>>) -> Self {
+        Self {
+            source: ShareAudio::Players,
+            tx,
+            selection,
+        }
+    }
 }
 
 /// One preview frame for the sharer's own view: RGBA, tightly packed,
@@ -398,7 +440,36 @@ const FRAME_KEEPALIVE: Duration = Duration::from_millis(1000);
 /// two seconds keeps the recovery window bounded in real time.
 const KEYFRAME_EVERY: Duration = Duration::from_secs(2);
 
-/// Stop switch for a running share.
+/// Live controls for a running share, shared with the encoder thread
+/// and the audio capture thread. The manage-stream dialog writes these;
+/// nothing here restarts the broadcast or the capture session.
+#[derive(Clone)]
+pub struct ShareControls {
+    /// Height cap, 0 = the capture's own size.
+    pub max_height: Arc<AtomicU32>,
+    /// Frame-rate cap, 0 = the capture's own rate.
+    pub max_fps: Arc<AtomicU32>,
+    /// Live app-audio selection; `None` on a camera share (no audio).
+    pub audio: Option<Arc<Mutex<ShareAudioSelection>>>,
+}
+
+impl ShareControls {
+    pub fn new(options: &ShareOptions, audio: Option<Arc<Mutex<ShareAudioSelection>>>) -> Self {
+        Self {
+            max_height: Arc::new(AtomicU32::new(options.max_height.unwrap_or(0))),
+            max_fps: Arc::new(AtomicU32::new(
+                options
+                    .max_fps
+                    .filter(|f| *f > 0.0)
+                    .map_or(0, |f| f.round() as u32),
+            )),
+            audio,
+        }
+    }
+}
+
+/// Stop switch for a running share, plus the live controls used to
+/// change its caps and app-audio selection without stopping it.
 ///
 /// `request_stop` only ASKS: completion is reported later as
 /// ShareEvent::Ended (after full teardown), and only then does the
@@ -408,11 +479,43 @@ const KEYFRAME_EVERY: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub struct ShareController {
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    controls: ShareControls,
 }
 
 impl ShareController {
     pub fn request_stop(&self) -> bool {
         self.stop_tx.send(()).is_ok()
+    }
+
+    /// Change the running share's caps. The encoder thread picks them up
+    /// on its next frame and rebuilds the encoder at the new size/rate
+    /// with a fresh IDR; the MoQ broadcast and watchers stay connected.
+    pub fn set_video_caps(&self, max_height: Option<u32>, max_fps: Option<f64>) {
+        self.controls
+            .max_height
+            .store(max_height.unwrap_or(0), Ordering::Relaxed);
+        self.controls.max_fps.store(
+            max_fps.filter(|f| *f > 0.0).map_or(0, |f| f.round() as u32),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Replace the app-audio selection of the running share. Returns
+    /// false on a share with no audio controls (a camera share).
+    pub fn set_share_audio(&self, enabled: bool, keys: Vec<String>) -> bool {
+        let Some(audio) = &self.controls.audio else {
+            return false;
+        };
+        let mut selection = audio.lock().unwrap();
+        selection.enabled = enabled;
+        selection.keys = keys;
+        true
+    }
+
+    /// Whether this share carries a share-audio participant (screen
+    /// shares do; camera shares do not).
+    pub fn has_audio(&self) -> bool {
+        self.controls.audio.is_some()
     }
 }
 
@@ -495,6 +598,8 @@ struct ShareEncoder {
     force_idr: Arc<AtomicBool>,
     /// The pre-share dialog's caps (see [`ShareOptions`]).
     options: ShareOptions,
+    /// Live caps written by the manage-stream dialog.
+    controls: ShareControls,
     /// The camera composited into the bottom-right corner, when this is
     /// a screen share with the overlay switched on.
     overlay: Option<CameraOverlay>,
@@ -673,6 +778,8 @@ struct ShareSenderArgs {
     /// Capture frames dropped because the encoder was busy.
     capture_drops: Arc<AtomicU64>,
     options: ShareOptions,
+    /// Live caps written by `ShareController::set_video_caps`.
+    controls: ShareControls,
     /// The camera overlay's latest-frame slot, when the dialog asked for
     /// one and the camera opened. `None` on a camera-only share.
     overlay: Option<CameraOverlay>,
@@ -1486,6 +1593,7 @@ impl ShareEncoder {
             die: sender.die,
             force_idr: sender.force_idr,
             options: sender.options,
+            controls: sender.controls,
             overlay: sender.overlay,
             overlay_buf: Vec::new(),
             tap: sender.tap,
@@ -1616,6 +1724,7 @@ impl ShareEncoder {
                 self.last_keyframe = std::time::Instant::now();
                 if let Some(moq) = self.moq.as_mut() {
                     moq.set_video_dimensions(enc_w as u32, enc_h as u32);
+                    moq.set_video_framerate(eff.round().max(1.0));
                 }
                 self.shown_fps = eff;
                 self.report_start = std::time::Instant::now();
@@ -1737,9 +1846,33 @@ impl ShareEncoder {
         }
     }
 
+    /// Apply live cap changes from the manage-stream dialog. A cap change
+    /// re-negotiates the encoder at the new size/rate inside this share:
+    /// the adaptive controller, encoder and MoQ catalog move together and
+    /// the new encoder starts with an IDR, so watchers see a seam-free
+    /// refresh instead of a closed stream.
+    fn apply_live_controls(&mut self) {
+        let height = self.controls.max_height.load(Ordering::Relaxed);
+        let fps = self.controls.max_fps.load(Ordering::Relaxed);
+        let max_height = (height > 0).then_some(height);
+        let max_fps = (fps > 0).then(|| f64::from(fps));
+        if max_height == self.options.max_height && max_fps == self.options.max_fps {
+            return;
+        }
+        self.options.max_height = max_height;
+        self.options.max_fps = max_fps;
+        if self.source.0 > 0 && self.source.1 > 0 {
+            let (width, height) = (self.source.0 as u32, self.source.1 as u32);
+            let fps = self.fps;
+            println!("share: live caps → height {max_height:?}, fps {max_fps:?}");
+            self.negotiate(width, height, fps);
+        }
+    }
+
     /// Encode one BGRA frame (strided) and send it. Returns false when the
     /// connection is gone; a dropped frame returns true.
     fn encode_bgra(&mut self, data: &Arc<Vec<u8>>, stride: usize) -> bool {
+        self.apply_live_controls();
         if self.encoder.is_none() {
             return true;
         }
@@ -1918,6 +2051,7 @@ impl ShareEncoder {
     /// buffer until this returns.
     #[cfg(feature = "vaapi")]
     fn encode_dmabuf(&mut self, frame: parley_core::video::DmaBufFrame) -> bool {
+        self.apply_live_controls();
         self.last_encode = Some(std::time::Instant::now());
         self.frame_encode(move |enc, out| enc.encode_dmabuf(frame, out))
     }
@@ -2108,6 +2242,7 @@ fn encoder_thread(
     capture_drops: Arc<AtomicU64>,
     die: tokio::sync::mpsc::UnboundedSender<()>,
     options: ShareOptions,
+    controls: ShareControls,
     overlay: Option<CameraOverlay>,
     tap: Option<PreviewSink>,
     moq: Option<MoqVideoPublisher>,
@@ -2125,6 +2260,7 @@ fn encoder_thread(
             force_idr,
             capture_drops,
             options,
+            controls,
             overlay,
             tap,
             preview_tx,
@@ -2263,10 +2399,14 @@ struct AudioState {
 #[cfg(target_os = "linux")]
 fn start_audio_capture(stop: Arc<AtomicBool>, tap: ShareAudioTap) {
     std::thread::spawn(move || {
-        let ShareAudioTap { source, tx } = tap;
+        let ShareAudioTap {
+            source,
+            tx,
+            selection,
+        } = tap;
         let result = match source {
             ShareAudio::Output => output_capture_thread(stop, tx),
-            ShareAudio::Players(targets) => players_capture_thread(stop, tx, targets),
+            ShareAudio::Players => players_capture_thread(stop, tx, selection),
         };
         if let Err(e) = result {
             eprintln!("share-audio: {e}");
@@ -2441,11 +2581,67 @@ fn output_capture_thread(
     Ok(())
 }
 
-/// Enumerate the applications currently playing into the graph.
+/// Stable identity of the application behind a playback stream. The
+/// share locks onto this, not onto the transient PipeWire node id: a
+/// paused browser or a game that splits its audio into music + ambient
+/// destroys and recreates its node, and the share must follow that app —
+/// never fall back to the default output, which carries Parley's voice.
+#[cfg(target_os = "linux")]
+fn audio_player_key(pid: Option<&str>, app: &str) -> String {
+    let app = app.trim().to_lowercase();
+    match pid.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(pid) => format!("pid:{pid}:{app}"),
+        None => format!("app:{app}"),
+    }
+}
+
+/// Turn one PipeWire node's properties into the picker's view. Pure
+/// (given a properties getter) so the Parley filter and the identity key
+/// are unit-testable without a live graph.
+#[cfg(target_os = "linux")]
+fn audio_player_from_props<'a, F>(id: u32, own_pid: &str, get: F) -> Option<AudioPlayer>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    if get(&pw::keys::MEDIA_CLASS) != Some("Stream/Output/Audio") {
+        return None;
+    }
+    let name = get(&pw::keys::NODE_NAME).filter(|v| !v.is_empty())?;
+    // Our own playback must never be a target. Name matching is the main
+    // guard (the ALSA/pulse shim names cpal's stream after the binary:
+    // "PipeWire ALSA [parley]" / "alsa_playback.parley"); the process id
+    // catches the rest when the graph exposes it.
+    if get("application.process.id") == Some(own_pid) {
+        return None;
+    }
+    let binary = get("application.process.binary").unwrap_or("");
+    let app = get("application.name")
+        .filter(|v| !v.is_empty())
+        .or_else(|| get("application.process.binary").filter(|v| !v.is_empty()))
+        .unwrap_or(name);
+    if is_parley(app) || is_parley(name) || is_parley(binary) {
+        return None; // our own voice or share — never a source
+    }
+    let description = get(&pw::keys::NODE_DESCRIPTION)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(app);
+    let key = audio_player_key(get("application.process.id"), app);
+    Some(AudioPlayer {
+        id,
+        key,
+        name: name.to_string(),
+        app: app.to_string(),
+        description: description.to_string(),
+    })
+}
+
+/// Enumerate the applications currently playing into the graph, one row
+/// per application (`AudioPlayer::key`).
 ///
 /// A fresh registry round-trip on its own connection: the caller gets a
 /// snapshot and nothing lingers. Blocking for up to ~600 ms by design;
-/// call it off the audio thread.
+/// call it off the audio thread. The dialog and the new-stream watcher
+/// call it periodically while they are active.
 ///
 /// Parley's own playback nodes are excluded HERE, at the source: a picker
 /// that offered them would re-create exactly the echo this path exists
@@ -2453,6 +2649,7 @@ fn output_capture_thread(
 #[cfg(target_os = "linux")]
 pub fn list_audio_players() -> Result<Vec<AudioPlayer>, String> {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::rc::Rc;
 
     let mainloop = pw::main_loop::MainLoopBox::new(None).map_err(|e| e.to_string())?;
@@ -2461,12 +2658,11 @@ pub fn list_audio_players() -> Result<Vec<AudioPlayer>, String> {
     let core = context.connect(None).map_err(|e| e.to_string())?;
     let registry = core.get_registry().map_err(|e| e.to_string())?;
 
-    let players: Rc<RefCell<Vec<AudioPlayer>>> = Rc::new(RefCell::new(Vec::new()));
+    // One entry per application key; the count keeps the description
+    // honest when one app has several playback nodes.
+    let players: Rc<RefCell<BTreeMap<String, (AudioPlayer, usize)>>> =
+        Rc::new(RefCell::new(BTreeMap::new()));
     let sink = players.clone();
-    // Our own playback must never be a target. Name matching alone is not
-    // enough: through the pulse/alsa compatibility layers cpal's stream is
-    // named "cpal-pulseaudio-<pid>" with no app name at all, so exclude by
-    // process id as well.
     let own_pid = std::process::id().to_string();
     let _listener = registry
         .add_listener_local()
@@ -2475,51 +2671,17 @@ pub fn list_audio_players() -> Result<Vec<AudioPlayer>, String> {
                 return;
             }
             let Some(props) = global.props else { return };
-            if props.get(&pw::keys::MEDIA_CLASS) != Some("Stream/Output/Audio") {
-                return;
-            }
-            let Some(name) = props.get(&pw::keys::NODE_NAME).filter(|v| !v.is_empty()) else {
+            let Some(player) = audio_player_from_props(global.id, &own_pid, |k| props.get(k))
+            else {
                 return;
             };
-            if props.get("application.process.id") == Some(own_pid.as_str()) {
-                return; // this very client's playback
+            let mut map = sink.borrow_mut();
+            match map.get_mut(&player.key) {
+                Some((_, count)) => *count += 1,
+                None => {
+                    map.insert(player.key.clone(), (player, 1));
+                }
             }
-            let app = props
-                .get("application.name")
-                .filter(|v| !v.is_empty())
-                .or_else(|| {
-                    props
-                        .get("application.process.binary")
-                        .filter(|v| !v.is_empty())
-                })
-                .unwrap_or(name);
-            if is_parley(app) || is_parley(name) {
-                return; // our own voice or share — never a source
-            }
-            let description = props
-                .get(&pw::keys::NODE_DESCRIPTION)
-                .filter(|v| !v.is_empty())
-                .unwrap_or(app);
-            let mut list = sink.borrow_mut();
-            if list.iter().any(|p| p.id == global.id) {
-                return;
-            }
-            // Two streams of the same app (two `pw-play`s, two browser
-            // profiles) can share a name; the picker still has to tell
-            // them apart.
-            let base = description.to_string();
-            let mut description = base.clone();
-            let mut n = 2;
-            while list.iter().any(|p| p.description == description) {
-                description = format!("{base} ({n})");
-                n += 1;
-            }
-            list.push(AudioPlayer {
-                id: global.id,
-                name: name.to_string(),
-                app: app.to_string(),
-                description,
-            });
         })
         .register();
 
@@ -2542,13 +2704,42 @@ pub fn list_audio_players() -> Result<Vec<AudioPlayer>, String> {
         }
     }
 
-    let mut out = players.borrow().clone();
+    let mut out: Vec<AudioPlayer> = players
+        .borrow()
+        .values()
+        .map(|(player, count)| {
+            let mut player = player.clone();
+            if *count > 1 {
+                player.description = format!("{count} streams");
+            }
+            player
+        })
+        .collect();
     out.sort_by(|a, b| {
         a.app
             .to_lowercase()
             .cmp(&b.app.to_lowercase())
             .then_with(|| a.description.cmp(&b.description))
     });
+    // Same-named different apps (two `mpv` processes have different
+    // process ids and therefore different keys) still need distinct
+    // second lines in the picker.
+    let mut used = std::collections::HashSet::new();
+    for player in &mut out {
+        let base = player.description.clone();
+        if used.insert(base.clone()) {
+            continue;
+        }
+        let mut n = 2;
+        loop {
+            let candidate = format!("{base} ({n})");
+            if used.insert(candidate.clone()) {
+                player.description = candidate;
+                break;
+            }
+            n += 1;
+        }
+    }
     Ok(out)
 }
 
@@ -2583,123 +2774,117 @@ const PLAYER_CAP_SAMPLES: usize = 240 * STEREO_SAMPLES_PER_MS;
 #[cfg(target_os = "linux")]
 const MIX_STEP_SAMPLES: usize = 10 * STEREO_SAMPLES_PER_MS;
 
-/// Capture specific application nodes — the echo-free path.
+/// The flags every per-app capture stream connects with. `DONT_RECONNECT`
+/// is the echo fix: when the app's node goes away PipeWire destroys the
+/// stream instead of re-linking it to the default sink's monitor, which
+/// carries everything the machine plays (Parley's own voice included).
+#[cfg(target_os = "linux")]
+fn capture_flags() -> pw::stream::StreamFlags {
+    pw::stream::StreamFlags::AUTOCONNECT
+        | pw::stream::StreamFlags::MAP_BUFFERS
+        | pw::stream::StreamFlags::DONT_RECONNECT
+}
+
+/// The app nodes a selection currently captures. Pure bookkeeping: a
+/// selected key keeps matching its app across node changes, and only
+/// nodes from the filtered registry (never Parley's) can be targets.
+#[cfg(target_os = "linux")]
+fn selected_targets(
+    nodes: &std::collections::BTreeMap<u32, AudioPlayer>,
+    selection: &ShareAudioSelection,
+) -> Vec<AudioPlayer> {
+    if !selection.enabled {
+        return Vec::new();
+    }
+    nodes
+        .values()
+        .filter(|n| selection.keys.iter().any(|k| k == &n.key))
+        .cloned()
+        .collect()
+}
+
+/// One live per-app capture stream on the shared audio loop.
+#[cfg(target_os = "linux")]
+struct ActiveCapture<'c> {
+    target: u32,
+    key: String,
+    source: std::rc::Rc<std::cell::RefCell<PlayerSource>>,
+    stream: pw::stream::StreamBox<'c>,
+    _listener: pw::stream::StreamListener<std::rc::Rc<std::cell::RefCell<PlayerSource>>>,
+}
+
+/// Capture the audio of the selected applications — the echo-free path.
 ///
-/// Every target is its own stream bound with `target.object`, all on this
-/// thread's mainloop. Their quanta are independent and need not match, so
-/// each accumulates into its own ring and a 10 ms collector sums whatever
-/// is ready: the mux always receives the same steady stereo shape. Parley's
-/// own playback is not among the sources — structural, not a subtraction.
+/// One PipeWire connection and registry for the whole share. The registry
+/// tracks every other application's playback node; the selection (stable
+/// app keys, not node ids) decides which are captured. A node that
+/// disappears is dropped at once; the app key stays selected, so when the
+/// app creates a playback node again the capture re-attaches to it. No
+/// stream can ever link to the default output: each one names its target
+/// and connects with [`capture_flags`], so PipeWire destroys it with its
+/// target rather than re-routing it to the sink monitor.
+///
+/// Every selected node has its own stream on this thread's mainloop.
+/// Their quanta are independent and need not match, so each accumulates
+/// into its own ring and a 10 ms collector sums whatever is ready: the
+/// mux always receives the same steady stereo shape, silence included
+/// (the audio track stays alive while nothing is selected).
 #[cfg(target_os = "linux")]
 fn players_capture_thread(
     stop: Arc<AtomicBool>,
     tx: SyncSender<Vec<f32>>,
-    targets: Vec<u32>,
+    selection: Arc<Mutex<ShareAudioSelection>>,
 ) -> Result<(), pw::Error> {
     use std::cell::RefCell;
+    use std::collections::{BTreeMap, HashSet};
     use std::rc::Rc;
 
-    if targets.is_empty() {
-        return Ok(());
-    }
     let mainloop = pw::main_loop::MainLoopBox::new(None)?;
     let context = pw::context::ContextBox::new(mainloop.loop_(), None)?;
     let core = context.connect(None)?;
+    let registry = core.get_registry()?;
 
-    let sources: Rc<RefCell<Vec<PlayerSource>>> = Rc::new(RefCell::new(
-        targets
-            .iter()
-            .map(|_| PlayerSource {
-                buf: std::collections::VecDeque::new(),
-                primed: false,
-            })
-            .collect(),
-    ));
+    // Every other application's live playback node, keyed by PipeWire
+    // global id. Registry callbacks maintain it; the reconcile step below
+    // (same thread, same loop) turns it plus the selection into capture
+    // streams.
+    let nodes: Rc<RefCell<BTreeMap<u32, AudioPlayer>>> = Rc::new(RefCell::new(BTreeMap::new()));
+    let own_pid = std::process::id().to_string();
+    let node_sink = nodes.clone();
+    let node_remove_sink = nodes.clone();
+    let _registry_listener = registry
+        .add_listener_local()
+        .global(move |global| {
+            if global.type_ != pw::types::ObjectType::Node {
+                return;
+            }
+            let Some(props) = global.props else { return };
+            let Some(player) = audio_player_from_props(global.id, &own_pid, |k| props.get(k))
+            else {
+                return;
+            };
+            node_sink.borrow_mut().insert(global.id, player);
+        })
+        .global_remove(move |id| {
+            // The app's node disappeared (paused browser, a game's audio
+            // event ended). Its capture stream is dropped at the next
+            // reconcile; the selected key stays and re-attaches when the
+            // app creates a new node.
+            node_remove_sink.borrow_mut().remove(&id);
+        })
+        .register();
 
     let values = f32_stereo_format_pod();
-    let mut streams = Vec::with_capacity(targets.len());
-    let mut listeners = Vec::with_capacity(targets.len());
-    for (index, target) in targets.iter().enumerate() {
-        let stream = pw::stream::StreamBox::new(
-            &core,
-            "parley-share-audio",
-            properties! {
-                *pw::keys::MEDIA_TYPE => "Audio",
-                *pw::keys::MEDIA_CATEGORY => "Capture",
-                *pw::keys::MEDIA_ROLE => "Music",
-                // Capturing playback, not a microphone...
-                *pw::keys::STREAM_CAPTURE_SINK => "true",
-                // Keep the tap running while the app is silent, so the
-                // mux never stalls on a paused game or a muted tab.
-                *pw::keys::NODE_PAUSE_ON_IDLE => "false",
-            },
-        )?;
-        let acc = sources.clone();
-        let listener = stream
-            .add_local_listener_with_user_data(index)
-            .state_changed(|_, _, _old, new| {
-                // A vanished node (app quit) surfaces here; never fatal —
-                // the remaining sources keep playing.
-                if let pw::stream::StreamState::Error(e) = new {
-                    eprintln!("share-audio: player stream error: {e}");
-                }
-            })
-            .process(move |stream, index| {
-                let Some(mut buffer) = stream.dequeue_buffer() else {
-                    return;
-                };
-                let datas = buffer.datas_mut();
-                if datas.is_empty() {
-                    return;
-                }
-                let data = &mut datas[0];
-                let chunk = data.chunk();
-                let size = chunk.size() as usize;
-                if size == 0 {
-                    return;
-                }
-                let offset = chunk.offset() as usize;
-                let Some(mapped) = data.data() else { return };
-                let Some(bytes) = mapped.get(offset..offset + size) else {
-                    return; // truncated buffer: skip
-                };
-                let mut acc = acc.borrow_mut();
-                let Some(source) = acc.get_mut(*index) else {
-                    return;
-                };
-                for b in bytes.as_chunks::<4>().0 {
-                    source.buf.push_back(f32::from_le_bytes(*b));
-                }
-                // Whole frames only: a dangling half-sample would shift
-                // every later L/R pair.
-                if source.buf.len() % 2 == 1 {
-                    source.buf.pop_back();
-                }
-                while source.buf.len() > PLAYER_CAP_SAMPLES {
-                    source.buf.pop_front();
-                }
-            })
-            .register()?;
-        let mut params = [spa::pod::Pod::from_bytes(&values).expect("serialized pod is valid")];
-        // THE fix for the echo: an explicit target id — one app's
-        // playback node, never the default sink's monitor. (Same
-        // mechanism the portal video stream uses for its node.)
-        stream.connect(
-            spa::utils::Direction::Input,
-            Some(*target),
-            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
-            &mut params,
-        )?;
-        println!("share-audio: capturing app node {target} ({index})");
-        streams.push(stream);
-        listeners.push(listener);
-    }
-
+    let mut captures: Vec<ActiveCapture> = Vec::new();
+    // Node ids that just failed to open/stream: don't spin on them; retry
+    // only after a short cooldown while the node is still in the graph.
+    let mut retry_after: BTreeMap<u32, std::time::Instant> = BTreeMap::new();
     // Collector: a fixed 10 ms clock, independent of every source's
     // quantum. `iterate` only pumps events; the deadline below decides
     // when a step is due, so a busy graph cannot speed it up.
     let mut next_tick = std::time::Instant::now() + Duration::from_millis(10);
     let mut drops: u64 = 0;
+
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -2707,6 +2892,65 @@ fn players_capture_thread(
         mainloop
             .loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(5)));
+
+        // --- reconcile: topology x selection → capture streams ---
+        let live = {
+            let sel = selection.lock().unwrap();
+            selected_targets(&nodes.borrow(), &sel)
+        };
+        let live_ids: HashSet<u32> = live.iter().map(|n| n.id).collect();
+        retry_after.retain(|id, _| live_ids.contains(id));
+
+        // Drop streams whose node vanished, was deselected, disabled, or
+        // errored. Disconnecting before the drop is belt-and-suspenders:
+        // StreamBox::drop destroys the client node anyway.
+        let now = std::time::Instant::now();
+        captures.retain(|cap| {
+            let node_ok = live.iter().any(|n| n.id == cap.target && n.key == cap.key);
+            let stream_ok = !matches!(cap.stream.state(), pw::stream::StreamState::Error(_));
+            if node_ok && stream_ok {
+                return true;
+            }
+            let _ = cap.stream.disconnect();
+            if !stream_ok {
+                eprintln!(
+                    "share-audio: capture for app node {} ended; will retry",
+                    cap.target
+                );
+                retry_after.insert(cap.target, now + Duration::from_secs(2));
+            }
+            false
+        });
+
+        // Attach a capture stream for every live node of a selected app.
+        for node in &live {
+            if captures.iter().any(|c| c.target == node.id) {
+                continue;
+            }
+            if let Some(until) = retry_after.get(&node.id)
+                && now < *until
+            {
+                continue;
+            }
+            match create_capture(&core, node, &values) {
+                Ok(cap) => {
+                    println!(
+                        "share-audio: capturing app node {} ({}, key {})",
+                        node.id, node.app, node.key
+                    );
+                    captures.push(cap);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "share-audio: capture app node {} ({}): {e}",
+                        node.id, node.app
+                    );
+                    retry_after.insert(node.id, now + Duration::from_secs(2));
+                }
+            }
+        }
+
+        // --- 10 ms mix clock ---
         let now = std::time::Instant::now();
         if now < next_tick {
             continue;
@@ -2718,6 +2962,8 @@ fn players_capture_thread(
         } else {
             next_tick + Duration::from_millis(10)
         };
+        let sources: Vec<Rc<RefCell<PlayerSource>>> =
+            captures.iter().map(|c| c.source.clone()).collect();
         let chunk = collect_mix(&sources, MIX_STEP_SAMPLES);
         if tx.try_send(chunk).is_err() {
             drops += 1;
@@ -2726,12 +2972,100 @@ fn players_capture_thread(
             }
         }
     }
-    for stream in &streams {
-        let _ = stream.disconnect();
+    for cap in &captures {
+        let _ = cap.stream.disconnect();
     }
-    drop(listeners);
+    drop(captures);
     println!("share-audio: player capture stopped");
     Ok(())
+}
+
+/// Open one capture stream bound to a single non-Parley app node.
+#[cfg(target_os = "linux")]
+fn create_capture<'c>(
+    core: &'c pw::core::Core,
+    node: &AudioPlayer,
+    pod: &[u8],
+) -> Result<ActiveCapture<'c>, pw::Error> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let stream = pw::stream::StreamBox::new(
+        core,
+        "parley-share-audio",
+        properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Music",
+            // Capturing playback, not a microphone...
+            *pw::keys::STREAM_CAPTURE_SINK => "true",
+            // Keep the tap running while the app is silent, so the mux
+            // never stalls on a paused game or a muted tab.
+            *pw::keys::NODE_PAUSE_ON_IDLE => "false",
+            // Die with the target (see capture_flags).
+            *pw::keys::NODE_DONT_RECONNECT => "true",
+        },
+    )?;
+    let source: Rc<RefCell<PlayerSource>> = Rc::new(RefCell::new(PlayerSource {
+        buf: std::collections::VecDeque::new(),
+        primed: false,
+    }));
+    let listener = stream
+        .add_local_listener_with_user_data(source.clone())
+        .state_changed(|_, _, old, new| {
+            if let pw::stream::StreamState::Error(e) = new {
+                eprintln!("share-audio: player stream {old:?} -> error: {e}");
+            }
+        })
+        .process(move |stream, source| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
+            }
+            let data = &mut datas[0];
+            let chunk = data.chunk();
+            let size = chunk.size() as usize;
+            if size == 0 {
+                return;
+            }
+            let offset = chunk.offset() as usize;
+            let Some(mapped) = data.data() else { return };
+            let Some(bytes) = mapped.get(offset..offset + size) else {
+                return; // truncated buffer: skip
+            };
+            let mut source = source.borrow_mut();
+            for b in bytes.as_chunks::<4>().0 {
+                source.buf.push_back(f32::from_le_bytes(*b));
+            }
+            // Whole frames only: a dangling half-sample would shift every
+            // later L/R pair.
+            if source.buf.len() % 2 == 1 {
+                source.buf.pop_back();
+            }
+            while source.buf.len() > PLAYER_CAP_SAMPLES {
+                source.buf.pop_front();
+            }
+        })
+        .register()?;
+    let mut params = [spa::pod::Pod::from_bytes(pod).expect("serialized pod is valid")];
+    stream.connect(
+        spa::utils::Direction::Input,
+        // An explicit target: one app's playback node, never the default
+        // sink's monitor. (Same mechanism the portal video stream uses.)
+        Some(node.id),
+        capture_flags(),
+        &mut params,
+    )?;
+    Ok(ActiveCapture {
+        target: node.id,
+        key: node.key.clone(),
+        source,
+        stream,
+        _listener: listener,
+    })
 }
 
 /// Sum one step across every selected app. Each primed source contributes
@@ -2739,13 +3073,10 @@ fn players_capture_thread(
 /// contributes silence for the missing tail — the mux's clock must never
 /// depend on one app.
 #[cfg(target_os = "linux")]
-fn collect_mix(
-    sources: &std::rc::Rc<std::cell::RefCell<Vec<PlayerSource>>>,
-    step: usize,
-) -> Vec<f32> {
+fn collect_mix(sources: &[std::rc::Rc<std::cell::RefCell<PlayerSource>>], step: usize) -> Vec<f32> {
     let mut mix = vec![0.0f32; step];
-    let mut acc = sources.borrow_mut();
-    for source in acc.iter_mut() {
+    for source in sources {
+        let mut source = source.borrow_mut();
         if !source.primed {
             if source.buf.len() >= PLAYER_PREBUFFER_SAMPLES {
                 source.primed = true;
@@ -3097,6 +3428,7 @@ pub async fn start(
         flag: force_idr.clone(),
         moq: moq.clone(),
     };
+    let controls = ShareControls::new(&options, audio.as_ref().map(|t| t.selection.clone()));
     let sender = ShareSenderArgs {
         conn: conn.clone(),
         moq: moq.clone(),
@@ -3104,6 +3436,7 @@ pub async fn start(
         force_idr: force_idr.clone(),
         capture_drops: capture_drops.clone(),
         options: options.clone(),
+        controls: controls.clone(),
         overlay: overlay.clone(),
         tap: preview.clone(),
         preview_tx: None,
@@ -3131,6 +3464,7 @@ pub async fn start(
     // owns the encoder, because the producer's buffer must stay dequeued
     // until the GPU has read it. The channel is unused (and dropped) there.
     let encoder_options = options.clone();
+    let controls_for_encoder = controls.clone();
     let enc_handle = if dmabuf {
         drop(frame_rx);
         None
@@ -3146,6 +3480,7 @@ pub async fn start(
                 capture_drops,
                 die_tx,
                 encoder_options,
+                controls_for_encoder,
                 overlay_for_encoder,
                 preview,
                 moq,
@@ -3283,7 +3618,7 @@ pub async fn start(
         let _ = events.send(ShareEvent::Ended { external });
     });
 
-    Ok((handle, ShareController { stop_tx }))
+    Ok((handle, ShareController { stop_tx, controls }))
 }
 
 #[cfg(all(test, feature = "vaapi", target_os = "linux"))]
@@ -3567,11 +3902,11 @@ mod share_audio_tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    fn source(samples: &[f32]) -> PlayerSource {
-        PlayerSource {
+    fn source(samples: &[f32]) -> Rc<RefCell<PlayerSource>> {
+        Rc::new(RefCell::new(PlayerSource {
             buf: samples.iter().copied().collect(),
             primed: false,
-        }
+        }))
     }
 
     /// Touches the live graph, so it is opt-in like the audio-device
@@ -3594,56 +3929,156 @@ mod share_audio_tests {
                 .all(|p| !is_parley(&p.name) && !is_parley(&p.app)),
             "this client's own playback must never be offered"
         );
+        // One row per application key.
+        let mut keys: Vec<&str> = players.iter().map(|p| p.key.as_str()).collect();
+        keys.sort_unstable();
+        let before = keys.len();
+        keys.dedup();
+        assert_eq!(keys.len(), before, "one picker row per app key");
     }
 
     #[test]
     fn unprimed_source_contributes_silence_and_keeps_its_backlog() {
-        let sources = Rc::new(RefCell::new(vec![source(&[0.5; 8])]));
+        let s = source(&[0.5; 8]);
+        let sources = vec![s.clone()];
         let mix = collect_mix(&sources, 16);
         assert_eq!(mix, vec![0.0; 16]);
-        assert_eq!(sources.borrow()[0].buf.len(), 8);
+        assert_eq!(s.borrow().buf.len(), 8);
     }
 
     #[test]
     fn primed_source_passes_through_and_two_sum_to_a_clamp() {
-        let mut one = source(&[0.75; PLAYER_PREBUFFER_SAMPLES * 2]);
-        one.primed = true;
-        let sources = Rc::new(RefCell::new(vec![one]));
+        let one = source(&[0.75; PLAYER_PREBUFFER_SAMPLES * 2]);
+        one.borrow_mut().primed = true;
+        let sources = vec![one.clone()];
         assert_eq!(collect_mix(&sources, 8), vec![0.75; 8]);
-        assert_eq!(
-            sources.borrow()[0].buf.len(),
-            PLAYER_PREBUFFER_SAMPLES * 2 - 8
-        );
+        assert_eq!(one.borrow().buf.len(), PLAYER_PREBUFFER_SAMPLES * 2 - 8);
 
-        let mut a = source(&[0.75; PLAYER_PREBUFFER_SAMPLES]);
-        a.primed = true;
-        let mut b = source(&[0.75; PLAYER_PREBUFFER_SAMPLES]);
-        b.primed = true;
-        let mixed = Rc::new(RefCell::new(vec![a, b]));
+        let a = source(&[0.75; PLAYER_PREBUFFER_SAMPLES]);
+        a.borrow_mut().primed = true;
+        let b = source(&[0.75; PLAYER_PREBUFFER_SAMPLES]);
+        b.borrow_mut().primed = true;
+        let mixed = vec![a, b];
         assert_eq!(collect_mix(&mixed, 4), vec![1.0; 4]);
     }
 
     #[test]
     fn underrun_fills_the_tail_with_silence() {
-        let mut short = source(&[1.0, 1.0]);
-        short.primed = true;
-        let sources = Rc::new(RefCell::new(vec![short]));
+        let short = source(&[1.0, 1.0]);
+        short.borrow_mut().primed = true;
+        let sources = vec![short];
         assert_eq!(collect_mix(&sources, 4), vec![1.0, 1.0, 0.0, 0.0]);
     }
 
     #[test]
     fn a_source_primes_once_it_reaches_the_prebuffer() {
-        let sources = Rc::new(RefCell::new(vec![source(
-            &[0.25; PLAYER_PREBUFFER_SAMPLES - 4],
-        )]));
+        let s = source(&[0.25; PLAYER_PREBUFFER_SAMPLES - 4]);
+        let sources = vec![s.clone()];
         // Below the prebuffer: still filling, silence, backlog intact.
         assert_eq!(collect_mix(&sources, 4), vec![0.0; 4]);
-        assert!(!sources.borrow()[0].primed);
-        assert_eq!(sources.borrow()[0].buf.len(), PLAYER_PREBUFFER_SAMPLES - 4);
+        assert!(!s.borrow().primed);
+        assert_eq!(s.borrow().buf.len(), PLAYER_PREBUFFER_SAMPLES - 4);
         // The next callback crosses the threshold; from then on it is a
         // normal source.
-        sources.borrow_mut()[0].buf.extend([0.25; 8]);
+        s.borrow_mut().buf.extend([0.25; 8]);
         assert_eq!(collect_mix(&sources, 4), vec![0.25; 4]);
-        assert!(sources.borrow()[0].primed);
+        assert!(s.borrow().primed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parley_nodes_and_other_inputs_are_never_players() {
+        let props = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        };
+        // Our ALSA/Pulse playback node (from a real pw-dump): named after
+        // the binary, no process id exposed — must still be rejected.
+        let parley = props(&[
+            ("media.class", "Stream/Output/Audio"),
+            ("node.name", "alsa_playback.parley"),
+            ("application.name", "PipeWire ALSA [parley]"),
+            ("node.description", "ALSA Playback [parley]"),
+        ]);
+        assert!(audio_player_from_props(79, "99999", parley).is_none());
+        // A sink or capture stream is not a playback stream.
+        let sink = props(&[("media.class", "Audio/Sink"), ("node.name", "sink")]);
+        assert!(audio_player_from_props(1, "99999", sink).is_none());
+        // A normal app with a process id keeps a pid-scoped key.
+        let app = props(&[
+            ("media.class", "Stream/Output/Audio"),
+            ("node.name", "firefox"),
+            ("application.name", "Firefox"),
+            ("application.process.id", "46056"),
+            ("application.process.binary", "firefox"),
+            ("node.description", "Firefox audio"),
+        ]);
+        let player = audio_player_from_props(93, "99999", app).expect("player");
+        assert_eq!(player.key, "pid:46056:firefox");
+        assert_eq!(player.app, "Firefox");
+        // The same process/app always produces the same key.
+        assert_eq!(
+            audio_player_key(Some("46056"), "Firefox"),
+            audio_player_key(Some("46056"), "firefox")
+        );
+        // Native PipeWire clients often expose no pid: the app name is
+        // the stable identity, not the transient node name.
+        let native = props(&[
+            ("media.class", "Stream/Output/Audio"),
+            ("node.name", "metrolist-audio"),
+            ("application.name", "Metrolist"),
+        ]);
+        let player = audio_player_from_props(69, "99999", native).expect("player");
+        assert_eq!(player.key, "app:metrolist");
+        // The process id guard catches playback whose name says nothing.
+        let own = props(&[
+            ("media.class", "Stream/Output/Audio"),
+            ("node.name", "cpal-pulseaudio-123"),
+            ("application.name", "cpal-pulseaudio-123"),
+            ("application.process.id", "123"),
+        ]);
+        assert!(audio_player_from_props(80, "123", own).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_locks_onto_the_app_and_never_a_fallback() {
+        use std::collections::BTreeMap;
+        let player = |id: u32, key: &str, app: &str| AudioPlayer {
+            id,
+            key: key.to_string(),
+            name: app.to_lowercase(),
+            app: app.to_string(),
+            description: app.to_string(),
+        };
+        let mut nodes = BTreeMap::new();
+        nodes.insert(5, player(5, "pid:10:firefox", "Firefox"));
+        nodes.insert(6, player(6, "pid:11:mpv", "mpv"));
+        let mut sel = ShareAudioSelection {
+            enabled: true,
+            keys: vec!["pid:10:firefox".to_string()],
+        };
+        // Only the selected app is targeted. Parley's own playback is
+        // never in `nodes` (the registry filter removes it), and there is
+        // no default-output fallback in this path.
+        let ids = |list: Vec<AudioPlayer>| -> Vec<u32> { list.iter().map(|p| p.id).collect() };
+        assert_eq!(ids(selected_targets(&nodes, &sel)), vec![5]);
+        // The app's node disappears: nothing is targeted.
+        nodes.remove(&5);
+        assert!(selected_targets(&nodes, &sel).is_empty());
+        // The app creates a new node (new id, same key): it is picked up
+        // again with no user action.
+        nodes.insert(42, player(42, "pid:10:firefox", "Firefox"));
+        assert_eq!(ids(selected_targets(&nodes, &sel)), vec![42]);
+        // Turning share audio off silences everything.
+        sel.enabled = false;
+        assert!(selected_targets(&nodes, &sel).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn per_app_capture_streams_never_reconnect_to_the_default_sink() {
+        let flags = capture_flags();
+        assert!(flags.contains(pw::stream::StreamFlags::DONT_RECONNECT));
+        assert!(flags.contains(pw::stream::StreamFlags::AUTOCONNECT));
     }
 }

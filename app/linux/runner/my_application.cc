@@ -39,6 +39,33 @@ static void present_action_cb(GSimpleAction* action, GVariant* parameter,
   gtk_window_present(GTK_WINDOW(user_data));
 }
 
+// "Include" on a new-audio-stream offer: the button carries the app key
+// as its target parameter. The share lives in Dart, so hand the key over
+// as a channel method call and let the Dart handler update the running
+// stream (and raise the window so the change is visible).
+static void share_audio_action_cb(GSimpleAction* action, GVariant* parameter,
+                                  gpointer user_data) {
+  (void)action;
+  gtk_window_present(GTK_WINDOW(user_data));
+  const gchar* key = nullptr;
+  if (parameter != nullptr &&
+      g_variant_is_of_type(parameter, G_VARIANT_TYPE_STRING)) {
+    key = g_variant_get_string(parameter, nullptr);
+  } else {
+    key = "";
+  }
+  if (notifications_channel == nullptr) {
+    return;
+  }
+  g_autoptr(FlValue) args = fl_value_new_map();
+  fl_value_set_string_take(args, "action",
+                           fl_value_new_string("includeShareAudio"));
+  fl_value_set_string_take(args, "key", fl_value_new_string(key));
+  fl_value_set_string_take(args, "app", fl_value_new_string(""));
+  fl_method_channel_invoke_method(notifications_channel, "action", args,
+                                  nullptr, nullptr, nullptr);
+}
+
 static void notifications_method_call_cb(FlMethodChannel* channel,
                                          FlMethodCall* method_call,
                                          gpointer user_data) {
@@ -46,23 +73,30 @@ static void notifications_method_call_cb(FlMethodChannel* channel,
   GtkWindow* window = GTK_WINDOW(user_data);
   const gchar* method = fl_method_call_get_name(method_call);
   g_autoptr(FlMethodResponse) response = nullptr;
-  if (g_strcmp0(method, "notify") == 0) {
+  if (g_strcmp0(method, "notify") == 0 ||
+      g_strcmp0(method, "shareAudio") == 0) {
+    const gboolean offer = g_strcmp0(method, "shareAudio") == 0;
     FlValue* args = fl_method_call_get_args(method_call);
     const gchar* title = nullptr;
     const gchar* body = nullptr;
+    const gchar* key = nullptr;
     if (args != nullptr && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
       FlValue* t = fl_value_lookup_string(args, "title");
       FlValue* b = fl_value_lookup_string(args, "body");
+      FlValue* k = fl_value_lookup_string(args, "key");
       if (t != nullptr && fl_value_get_type(t) == FL_VALUE_TYPE_STRING) {
         title = fl_value_get_string(t);
       }
       if (b != nullptr && fl_value_get_type(b) == FL_VALUE_TYPE_STRING) {
         body = fl_value_get_string(b);
       }
+      if (k != nullptr && fl_value_get_type(k) == FL_VALUE_TYPE_STRING) {
+        key = fl_value_get_string(k);
+      }
     }
     GApplication* app = G_APPLICATION(gtk_window_get_application(window));
     gboolean sent = FALSE;
-    if (app != nullptr && title != nullptr) {
+    if (app != nullptr && title != nullptr && (!offer || key != nullptr)) {
       g_autoptr(GNotification) notification = g_notification_new(title);
       if (body != nullptr) {
         g_notification_set_body(notification, body);
@@ -70,11 +104,22 @@ static void notifications_method_call_cb(FlMethodChannel* channel,
       g_notification_set_category(notification, "im.received");
       g_notification_set_priority(notification, G_NOTIFICATION_PRIORITY_NORMAL);
       g_notification_set_default_action(notification, "app.present");
-      // One id on purpose: a second poke updates the banner instead of
-      // leaving a stack of them.
-      g_application_send_notification(app, "poke", notification);
+      if (offer) {
+        // A real action button: the key rides the action's string
+        // parameter back to share_audio_action_cb, so one button per
+        // offer can target a specific newly spawned app stream.
+        g_notification_add_button_with_target(
+            notification, "Include", "app.include-share-audio", "s", key);
+        g_autofree gchar* id = g_strdup_printf("share-audio-%s", key);
+        g_application_send_notification(app, id, notification);
+        g_message("notifications: share audio offer (%s)", key);
+      } else {
+        // One id on purpose: a second poke updates the banner instead of
+        // leaving a stack of them.
+        g_application_send_notification(app, "poke", notification);
+        g_message("notifications: poke (%s)", title);
+      }
       sent = TRUE;
-      g_message("notifications: poke (%s)", title);
     }
     response = FL_METHOD_RESPONSE(
         fl_method_success_response_new(fl_value_new_bool(sent)));
@@ -242,6 +287,7 @@ static void my_application_activate(GApplication* application) {
   // window (the app is G_APPLICATION_NON_UNIQUE, so one process has one).
   static const GActionEntry app_entries[] = {
       {"present", present_action_cb, nullptr, nullptr, nullptr},
+      {"include-share-audio", share_audio_action_cb, "s", nullptr, nullptr},
   };
   g_action_map_add_action_entries(G_ACTION_MAP(application), app_entries,
                                   G_N_ELEMENTS(app_entries), window);

@@ -367,6 +367,16 @@ impl MoqVideoPublisher {
         });
     }
 
+    /// Keep the catalog's frame-rate hint in step with a live cap change
+    /// (the manage-stream dialog can change the rate mid-share).
+    pub fn set_video_framerate(&mut self, fps: f64) {
+        let _ = self.catalog.mutate(|catalog| {
+            if let Some(video) = catalog.video.renditions.get_mut("video") {
+                video.framerate = Some(fps);
+            }
+        });
+    }
+
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
     }

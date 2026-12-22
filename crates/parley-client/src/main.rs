@@ -1323,10 +1323,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 tx.clone(),
                                             );
                                             (
-                                                Some(screen::ShareAudioTap {
-                                                    source: screen::ShareAudio::Output,
-                                                    tx: raw_tx,
-                                                }),
+                                                Some(screen::ShareAudioTap::output(raw_tx)),
                                                 Some(rx),
                                             )
                                         } else {

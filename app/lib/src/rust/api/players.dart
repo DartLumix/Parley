@@ -14,35 +14,45 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 /// Empty — never an error — when this build has no screen-capture
 /// feature or the platform audio graph cannot be reached: the dialog
 /// then offers no per-app audio instead of failing the share. The list
-/// is a snapshot, so a player that starts after the dialog opened is
-/// simply not in it. Parley's own playback is never listed: capturing
-/// it is the echo this feature exists to avoid.
+/// is a point-in-time snapshot (the dialogs and the post-share watcher
+/// poll it again). Parley's own playback is never listed: capturing it
+/// is the echo this feature exists to avoid.
 Future<List<ShareAudioPlayer>> listShareAudioPlayers() =>
     RustLib.instance.api.crateApiPlayersListShareAudioPlayers();
 
 /// One selectable application, as the share dialog shows it.
 class ShareAudioPlayer {
-  /// Capture target, handed back to `start_screen_share` unchanged.
-  /// Linux: the PipeWire global id of the app's playback node
-  /// (unique per stream). Windows: the process id of the audio
-  /// session's owner (unique per process, which is the unit WASAPI
-  /// process loopback captures).
+  /// Current platform capture target (display/telemetry only — the
+  /// share never stores it). Linux: the PipeWire global id of one of
+  /// the app's playback nodes. Windows: the process id of the audio
+  /// session's owner.
   final int id;
+
+  /// Stable application key: the value the dialog selects and sends
+  /// back to `start_screen_share` / `update_screen_share` unchanged.
+  /// Linux: `pid:<pid>:<app>` when the process id is known, else
+  /// `app:<app>`. Windows: `pid:<pid>`. It survives the app closing
+  /// and recreating its playback node, which is what lets a running
+  /// share follow the app without falling back to the whole output.
+  final String key;
 
   /// Application name (the picker's first line).
   final String app;
 
-  /// Stream description when the app sets one (second line).
+  /// Stream description when the app sets one (second line). Shared
+  /// applications show how many playback streams they have.
   final String description;
 
   const ShareAudioPlayer({
     required this.id,
+    required this.key,
     required this.app,
     required this.description,
   });
 
   @override
-  int get hashCode => id.hashCode ^ app.hashCode ^ description.hashCode;
+  int get hashCode =>
+      id.hashCode ^ key.hashCode ^ app.hashCode ^ description.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -50,6 +60,7 @@ class ShareAudioPlayer {
       other is ShareAudioPlayer &&
           runtimeType == other.runtimeType &&
           id == other.id &&
+          key == other.key &&
           app == other.app &&
           description == other.description;
 }

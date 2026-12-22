@@ -75,7 +75,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -212963250;
+  int get rustContentHash => -1740125922;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -329,7 +329,7 @@ abstract class RustLibApi extends BaseApi {
     required int maxHeight,
     required int maxFps,
     required bool shareAudio,
-    required List<int> audioPlayers,
+    required List<String> audioPlayers,
     required bool camera,
     required bool cameraOverlay,
   });
@@ -346,6 +346,14 @@ abstract class RustLibApi extends BaseApi {
     required List<int> avatar,
     required String avatarMime,
     required bool clearAvatar,
+  });
+
+  Future<void> crateApiSessionUpdateScreenShare({
+    required int sessionId,
+    required int maxHeight,
+    required int maxFps,
+    required bool audioEnabled,
+    required List<String> audioPlayers,
   });
 
   Future<BigInt> crateApiBlobUploadChatFile({
@@ -2306,7 +2314,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     required int maxHeight,
     required int maxFps,
     required bool shareAudio,
-    required List<int> audioPlayers,
+    required List<String> audioPlayers,
     required bool camera,
     required bool cameraOverlay,
   }) {
@@ -2318,7 +2326,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_u_32(maxHeight, serializer);
           sse_encode_u_32(maxFps, serializer);
           sse_encode_bool(shareAudio, serializer);
-          sse_encode_list_prim_u_32_loose(audioPlayers, serializer);
+          sse_encode_list_String(audioPlayers, serializer);
           sse_encode_bool(camera, serializer);
           sse_encode_bool(cameraOverlay, serializer);
           pdeCallFfi(
@@ -2482,6 +2490,53 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       );
 
   @override
+  Future<void> crateApiSessionUpdateScreenShare({
+    required int sessionId,
+    required int maxHeight,
+    required int maxFps,
+    required bool audioEnabled,
+    required List<String> audioPlayers,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_u_32(sessionId, serializer);
+          sse_encode_u_32(maxHeight, serializer);
+          sse_encode_u_32(maxFps, serializer);
+          sse_encode_bool(audioEnabled, serializer);
+          sse_encode_list_String(audioPlayers, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 63,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiSessionUpdateScreenShareConstMeta,
+        argValues: [sessionId, maxHeight, maxFps, audioEnabled, audioPlayers],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSessionUpdateScreenShareConstMeta =>
+      const TaskConstMeta(
+        debugName: "update_screen_share",
+        argNames: [
+          "sessionId",
+          "maxHeight",
+          "maxFps",
+          "audioEnabled",
+          "audioPlayers",
+        ],
+      );
+
+  @override
   Future<BigInt> crateApiBlobUploadChatFile({
     required int sessionId,
     required BigInt channelId,
@@ -2499,7 +2554,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 63,
+            funcId: 64,
             port: port_,
           );
         },
@@ -2531,7 +2586,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 64,
+            funcId: 65,
             port: port_,
           );
         },
@@ -2563,7 +2618,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 65,
+            funcId: 66,
             port: port_,
           );
         },
@@ -2871,18 +2926,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  List<int> dco_decode_list_prim_u_32_loose(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw as List<int>;
-  }
-
-  @protected
-  Uint32List dco_decode_list_prim_u_32_strict(dynamic raw) {
-    // Codec=Dco (DartCObject based), see doc to use other codecs
-    return raw as Uint32List;
-  }
-
-  @protected
   List<int> dco_decode_list_prim_u_8_loose(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return raw as List<int>;
@@ -3078,12 +3121,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ShareAudioPlayer dco_decode_share_audio_player(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 3)
-      throw Exception('unexpected arr length: expect 3 but see ${arr.length}');
+    if (arr.length != 4)
+      throw Exception('unexpected arr length: expect 4 but see ${arr.length}');
     return ShareAudioPlayer(
       id: dco_decode_u_32(arr[0]),
-      app: dco_decode_String(arr[1]),
-      description: dco_decode_String(arr[2]),
+      key: dco_decode_String(arr[1]),
+      app: dco_decode_String(arr[2]),
+      description: dco_decode_String(arr[3]),
     );
   }
 
@@ -3560,20 +3604,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  List<int> sse_decode_list_prim_u_32_loose(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var len_ = sse_decode_i_32(deserializer);
-    return deserializer.buffer.getUint32List(len_);
-  }
-
-  @protected
-  Uint32List sse_decode_list_prim_u_32_strict(SseDeserializer deserializer) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    var len_ = sse_decode_i_32(deserializer);
-    return deserializer.buffer.getUint32List(len_);
-  }
-
-  @protected
   List<int> sse_decode_list_prim_u_8_loose(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var len_ = sse_decode_i_32(deserializer);
@@ -3851,10 +3881,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ShareAudioPlayer sse_decode_share_audio_player(SseDeserializer deserializer) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     var var_id = sse_decode_u_32(deserializer);
+    var var_key = sse_decode_String(deserializer);
     var var_app = sse_decode_String(deserializer);
     var var_description = sse_decode_String(deserializer);
     return ShareAudioPlayer(
       id: var_id,
+      key: var_key,
       app: var_app,
       description: var_description,
     );
@@ -4313,28 +4345,6 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   }
 
   @protected
-  void sse_encode_list_prim_u_32_loose(
-    List<int> self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    serializer.buffer.putUint32List(
-      self is Uint32List ? self : Uint32List.fromList(self),
-    );
-  }
-
-  @protected
-  void sse_encode_list_prim_u_32_strict(
-    Uint32List self,
-    SseSerializer serializer,
-  ) {
-    // Codec=Sse (Serialization based), see doc to use other codecs
-    sse_encode_i_32(self.length, serializer);
-    serializer.buffer.putUint32List(self);
-  }
-
-  @protected
   void sse_encode_list_prim_u_8_loose(
     List<int> self,
     SseSerializer serializer,
@@ -4565,6 +4575,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   ) {
     // Codec=Sse (Serialization based), see doc to use other codecs
     sse_encode_u_32(self.id, serializer);
+    sse_encode_String(self.key, serializer);
     sse_encode_String(self.app, serializer);
     sse_encode_String(self.description, serializer);
   }

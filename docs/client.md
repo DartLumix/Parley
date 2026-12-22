@@ -30,8 +30,8 @@ matching the desktop (`xdg-desktop-portal-hyprland`, `-wlr`, `-kde`,
 
 **Windows.** Download `parley-<version>-windows-x86_64.zip`, extract it
 anywhere and run `parley.exe` — nothing to install. Voice with echo
-cancellation, chat, sharing (Windows Graphics Capture, with whole-output
-or per-app WASAPI audio), hardware Media Foundation encode/decode and
+cancellation, chat, sharing (Windows Graphics Capture, with per-app
+WASAPI audio locked to the selected apps), hardware Media Foundation encode/decode and
 watching work; the zip is unsigned, so
 SmartScreen warns on the first run. Capturing needs Windows 10 1903 or
 newer; per-app audio uses process loopback, which needs 2004. Settings
@@ -129,12 +129,32 @@ same trust decision.
   share rather than running beside it. Windows hides the camera choice
   until a Media Foundation source exists. For a screen share the same
   dialog has a *Share audio* switch and the list of applications playing
-  right now:
-  tick one or more and each is captured on its own (PipeWire nodes on
-  Linux, WASAPI process loopback on Windows), so Parley's playback (the
-  voice channel, other shares) is never in the stream and a viewer
-  cannot hear themselves back. No guard, no subtraction — the echo is
-  excluded by construction. The software encoder (openh264) is capped
+  right now. The list stays live while the dialog is open (it refreshes
+  about once a second), so an app that starts playing after the dialog
+  opened appears as a selectable row; tick one or more and each is
+  captured on its own (PipeWire apps on Linux, WASAPI process loopback on
+  Windows), so Parley's playback (the voice channel, other shares) is
+  never in the stream and a viewer cannot hear themselves back. No
+  guard, no subtraction — the echo is excluded by construction.
+  While sharing, the bar's button becomes *Manage stream*: the dialog
+  shows the stream's source and camera overlay (read-only, fixed for the
+  running share), resolution and frame rate, and the same live audio
+  list with the audio switch. Every change applies immediately without
+  closing or reopening the stream — the encoder renegotiates at the new
+  size/rate with a fresh keyframe and watchers stay connected, and the
+  audio capture reconciles its app taps live. *Stop sharing* is in that
+  dialog (and on your own tile's fullscreen page). The selection locks
+  onto the application, not one transient playback stream: if a selected
+  app's audio node disappears (a paused browser, a game's music/ambient
+  event), the share stops capturing that node, keeps the remaining
+  selected apps, and re-attaches automatically when the app plays again.
+  An empty selection or audio off is silence — the app path has no
+  whole-output fallback, so it can never pick up Parley's own voice.
+  For the first minute after a screen share starts, a newly spawned app
+  stream (one that was not in the dialog) raises a Parley notification
+  offering to include it: on Linux with an *Include* button, on Windows
+  clicking the balloon is the include action; when no desktop banner is
+  available an in-app SnackBar offers the same action. The software encoder (openh264) is capped
   at 1080p whatever *Source* says: measured at 1440p it needs ~35 ms per
   frame against a 33 ms slot, so half the frames would be dropped. With
   *Hardware encoding* on (VA-API on Linux, Media Foundation on Windows,
@@ -237,7 +257,7 @@ folder.
 | share starts but looks blocky after picking a cap | the cap scales the capture down on the CPU; pick *Source* or a larger height on a slow machine |
 | *Source* on a 1440p/4K display streams 1080p | the software encoder's ceiling (see *Screen share*); enable *Hardware encoding* to send the full size |
 | a share stutters while the sender's CPU is busy | software 1080p30 is near the limit on eight cores (~19 ms per frame, p95 ~35 ms). Lower the share height/frame rate, or use hardware encoding |
-| a viewer hears their own voice in the shared stream | the sharer is on the whole-output path (`--share-audio` on the CLI), whose monitor includes our playback; the guard subtracts this client's own playback, but a **second** Parley instance playing to the same sink defeats it. In the app, open *Share screen* → *Share audio* and tick the apps to send: each is captured from its own PipeWire node, and Parley's playback is never offered |
+| a viewer hears their own voice in the shared stream | in the app this should not happen: share audio only captures the selected apps (never the whole output, never Parley), a vanished app stream waits for the app instead of falling back, and the app list is refreshed live in *Share screen* and *Manage stream*. Use *Manage stream* → *Share audio* to check which apps are ticked. The whole-output path remains only on the CLI's `--share-audio`, whose monitor includes our playback; its guard subtracts this client's own playback, but a **second** Parley instance playing to the same sink defeats it |
 | a share stutters while the **viewer's** CPU is busy | the viewer drops stale incomplete groups and resumes at the next keyframe, and its five-second report steers the publisher's FPS-first adaptive controller. The server does not transcode. The `video: viewer sustaining … fps` line names the decode rate; if it stays low at a small share, the machine has no decode headroom left |
 | own preview stays black | frames are only produced once capture delivers its first buffer — check the `share: encoder ready` line |
 | a share's tile says "connecting…" | the first decoded frame has not reached the display yet; if it stays there, check the receiver's `video:` lines |

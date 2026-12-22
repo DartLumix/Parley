@@ -42,6 +42,15 @@ std::wstring ArgumentString(const flutter::EncodableMap& args,
   return text == nullptr ? std::wstring() : WideFromUtf8(*text);
 }
 
+std::string ArgumentUtf8(const flutter::EncodableMap& args, const char* key) {
+  const auto it = args.find(flutter::EncodableValue(key));
+  if (it == args.end()) {
+    return std::string();
+  }
+  const auto* text = std::get_if<std::string>(&it->second);
+  return text == nullptr ? std::string() : *text;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -119,12 +128,15 @@ bool FlutterWindow::OnCreate() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
-        if (call.method_name() != "notify") {
+        const bool offer = call.method_name() == "shareAudio";
+        if (call.method_name() != "notify" && !offer) {
           result->NotImplemented();
           return;
         }
         std::wstring title = L"Parley";
         std::wstring body;
+        ClearPendingNotificationAction();
+        bool has_key = false;
         if (const auto* args =
                 std::get_if<flutter::EncodableMap>(call.arguments())) {
           const std::wstring sent_title = ArgumentString(*args, "title");
@@ -132,9 +144,23 @@ bool FlutterWindow::OnCreate() {
             title = sent_title;
           }
           body = ArgumentString(*args, "body");
+          if (offer) {
+            pending_notification_action_ = "includeShareAudio";
+            pending_notification_key_ = ArgumentUtf8(*args, "key");
+            pending_notification_app_ = ArgumentUtf8(*args, "app");
+            has_key = !pending_notification_key_.empty();
+          }
         }
-        ShowNotification(title, body);
-        result->Success(flutter::EncodableValue(true));
+        if (offer && !has_key) {
+          ClearPendingNotificationAction();
+          result->Success(flutter::EncodableValue(false));
+          return;
+        }
+        const bool shown = ShowNotification(title, body);
+        if (!shown) {
+          ClearPendingNotificationAction();
+        }
+        result->Success(flutter::EncodableValue(shown));
       });
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -181,11 +207,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   if (message == kTrayCallbackMessage) {
     const UINT event = LOWORD(lparam);
-    if (event == WM_LBUTTONUP || event == NIN_BALLOONUSERCLICK) {
+    if (event == WM_LBUTTONUP) {
       if (IsIconic(hwnd)) {
         ShowWindow(hwnd, SW_RESTORE);
       }
       SetForegroundWindow(hwnd);
+    } else if (event == NIN_BALLOONUSERCLICK) {
+      if (IsIconic(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+      }
+      SetForegroundWindow(hwnd);
+      InvokeNotificationAction();
+    } else if (event == NIN_BALLOONTIMEOUT) {
+      // The banner timed out; a later click cannot belong to it.
+      ClearPendingNotificationAction();
     }
     return 0;
   }
@@ -241,11 +276,11 @@ void FlutterWindow::SetFullscreen(bool on) {
   }
 }
 
-void FlutterWindow::ShowNotification(const std::wstring& title,
+bool FlutterWindow::ShowNotification(const std::wstring& title,
                                      const std::wstring& body) {
   HWND hwnd = GetHandle();
   if (!hwnd) {
-    return;
+    return false;
   }
   // A balloon needs a notification-area icon. Add it on first use (the
   // feature is opt-in) and keep it while the app runs; its only jobs are
@@ -259,9 +294,9 @@ void FlutterWindow::ShowNotification(const std::wstring& title,
     tray_icon_.uCallbackMessage = kTrayCallbackMessage;
     tray_icon_.hIcon =
         LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
-    wcsncpy_s(tray_icon_.szTip, L"Parley — poke notifications", _TRUNCATE);
+    wcsncpy_s(tray_icon_.szTip, L"Parley notifications", _TRUNCATE);
     if (!Shell_NotifyIconW(NIM_ADD, &tray_icon_)) {
-      return;
+      return false;
     }
     tray_icon_added_ = true;
   }
@@ -274,5 +309,28 @@ void FlutterWindow::ShowNotification(const std::wstring& title,
   data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
   wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
   wcsncpy_s(data.szInfo, body.c_str(), _TRUNCATE);
-  Shell_NotifyIconW(NIM_MODIFY, &data);
+  return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+}
+
+void FlutterWindow::ClearPendingNotificationAction() {
+  pending_notification_action_.clear();
+  pending_notification_key_.clear();
+  pending_notification_app_.clear();
+}
+
+void FlutterWindow::InvokeNotificationAction() {
+  if (pending_notification_action_.empty() || notifications_channel_ == nullptr) {
+    ClearPendingNotificationAction();
+    return;
+  }
+  flutter::EncodableMap args;
+  args[flutter::EncodableValue("action")] =
+      flutter::EncodableValue(pending_notification_action_);
+  args[flutter::EncodableValue("key")] =
+      flutter::EncodableValue(pending_notification_key_);
+  args[flutter::EncodableValue("app")] =
+      flutter::EncodableValue(pending_notification_app_);
+  notifications_channel_->InvokeMethod(
+      "action", std::make_unique<flutter::EncodableValue>(args));
+  ClearPendingNotificationAction();
 }

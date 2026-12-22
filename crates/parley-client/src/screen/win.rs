@@ -74,8 +74,8 @@ use windows_capture::settings::{
 };
 
 use super::{
-    CameraOverlay, PreviewSink, ShareAudio, ShareAudioTap, ShareController, ShareHandle,
-    ShareOptions, ToEncoder, encoder_thread,
+    CameraOverlay, PreviewSink, ShareAudio, ShareAudioSelection, ShareAudioTap, ShareController,
+    ShareControls, ShareHandle, ShareOptions, ToEncoder, encoder_thread,
 };
 use crate::ShareEvent;
 
@@ -548,6 +548,8 @@ pub async fn start_camera(
 
     let encoder_pending = pending.clone();
     let encoder_drops = capture_drops.clone();
+    let controls = ShareControls::new(&options, None);
+    let controls_for_encoder = controls.clone();
     let enc_handle = std::thread::Builder::new()
         .name("parley-camera-encode".into())
         .spawn(move || {
@@ -561,6 +563,7 @@ pub async fn start_camera(
                 encoder_drops,
                 die_tx,
                 options,
+                controls_for_encoder,
                 None,
                 preview,
                 moq,
@@ -662,7 +665,7 @@ pub async fn start_camera(
         let _ = events_for_task.send(ShareEvent::Ended { external: false });
     });
 
-    Ok((handle, ShareController { stop_tx }))
+    Ok((handle, ShareController { stop_tx, controls }))
 }
 
 /// Camera overlay for a Windows screen share. The Media Foundation
@@ -727,6 +730,7 @@ pub async fn start(
         flag: force_idr.clone(),
         moq: moq.clone(),
     };
+    let controls = ShareControls::new(&options, audio.as_ref().map(|t| t.selection.clone()));
     // The overlay is opt-in. If the camera fails to open, the thread
     // logs it and the screen keeps going; nothing downstream depends on
     // it having produced a frame.
@@ -839,6 +843,7 @@ pub async fn start(
         }
     }
 
+    let controls_for_encoder = controls.clone();
     let encoder = match std::thread::Builder::new()
         .name("parley-share-encoder".into())
         .spawn(move || {
@@ -852,6 +857,7 @@ pub async fn start(
                 capture_drops,
                 die_tx,
                 options,
+                controls_for_encoder,
                 overlay_for_encoder,
                 preview,
                 moq,
@@ -964,7 +970,7 @@ pub async fn start(
         let _ = events.send(ShareEvent::Ended { external });
     });
 
-    Ok((handle, ShareController { stop_tx }))
+    Ok((handle, ShareController { stop_tx, controls }))
 }
 
 // ---- share audio (WASAPI loopback) ----
@@ -975,10 +981,14 @@ fn start_audio_capture(stop: Arc<AtomicBool>, tap: ShareAudioTap) {
     std::thread::Builder::new()
         .name("parley-share-audio".into())
         .spawn(move || {
-            let ShareAudioTap { source, tx } = tap;
+            let ShareAudioTap {
+                source,
+                tx,
+                selection,
+            } = tap;
             let result = match source {
                 ShareAudio::Output => output_capture_thread(stop, tx),
-                ShareAudio::Players(pids) => players_capture_thread(stop, tx, pids),
+                ShareAudio::Players => players_capture_thread(stop, tx, selection),
             };
             if let Err(e) = result {
                 eprintln!("share-audio: {e}");
@@ -1017,41 +1027,48 @@ fn output_capture_thread(
     run_capture(stop, sys_tx, client)
 }
 
+/// The PIDs a live selection names. Windows keys are `pid:<pid>`; any
+/// other key format is ignored here (and an empty list or a disabled
+/// selection is silence, never the whole output).
+fn selected_pids(selection: &ShareAudioSelection) -> Vec<u32> {
+    if !selection.enabled {
+        return Vec::new();
+    }
+    // Defense in depth: the picker never lists PID 0 (system sounds) or
+    // this process, and the capture path refuses them too even if a stale
+    // or malformed key ever names them — Parley's own playback must never
+    // be captured.
+    let own_pid = std::process::id();
+    let mut pids: Vec<u32> = selection
+        .keys
+        .iter()
+        .filter_map(|key| key.strip_prefix("pid:").and_then(|p| p.parse::<u32>().ok()))
+        .filter(|pid| *pid != 0 && *pid != own_pid)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// One selected app's live capture thread.
+struct ActivePid {
+    feed: Arc<PlayerFeed>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
 /// The per-application tap: one process-loopback client per selected
-/// PID, summed by [`players_capture_thread`]. Windows 10 2004+ only;
-/// the picker's list is what the user chose from, so a PID that died in
-/// the meantime is logged, not fatal.
+/// PID, reconciled live against `selection` (the manage-stream dialog's
+/// edits apply without restarting the share), summed at a steady 10 ms
+/// cadence. Windows 10 2004+ only; a PID that died is logged, not
+/// fatal, and stays silent while selected (a new instance is a new PID
+/// and a new picker key). With nothing selected the thread keeps
+/// sending silence so the audio track stays alive.
 fn players_capture_thread(
     stop: Arc<AtomicBool>,
     sys_tx: SyncSender<Vec<f32>>,
-    pids: Vec<u32>,
+    selection: Arc<Mutex<ShareAudioSelection>>,
 ) -> Result<(), String> {
-    if pids.is_empty() {
-        return Err("no application selected for share audio".to_string());
-    }
-    let feeds: Vec<Arc<PlayerFeed>> = pids.iter().map(|_| Arc::new(PlayerFeed::new())).collect();
-    let mut handles = Vec::new();
-    for (pid, feed) in pids.into_iter().zip(feeds.iter().cloned()) {
-        let stop = stop.clone();
-        let handle = std::thread::Builder::new()
-            .name(format!("parley-share-audio-{pid}"))
-            .spawn(move || {
-                if let Err(e) = one_player_capture(stop, pid, feed.clone()) {
-                    eprintln!("share-audio: pid {pid}: {e}");
-                }
-                feed.alive.store(false, Ordering::Relaxed);
-            });
-        match handle {
-            Ok(h) => handles.push(h),
-            Err(e) => eprintln!("share-audio: pid {pid} thread: {e}"),
-        }
-    }
-
-    // Mix at a fixed 10 ms step. Each feed is drained independently, so
-    // one app's event jitter cannot shift another's timeline; a feed
-    // that has not produced a full step contributes silence, exactly as
-    // a paused PipeWire node would.
-    //
     // A 10 ms cadence needs a 1 ms timer: Windows' default Sleep
     // granularity is ~15.6 ms, which would deliver audio ~35% slow and
     // make the receiver's jitter buffer conceal constantly. Audio apps
@@ -1062,7 +1079,80 @@ fn players_capture_thread(
     // must deliver the audio that elapsed, or the stream slowly falls
     // behind real time and the receiver starves.
     let mut clock = Instant::now();
-    'mix: while !stop.load(Ordering::Relaxed) {
+    let mut feeds: Vec<(u32, ActivePid)> = Vec::new();
+    // Threads of deselected apps exit within one 100 ms event timeout;
+    // their handles are reaped on a later loop without blocking the mix.
+    let mut reaping: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        // --- reconcile: live selection → capture threads ---
+        let wanted = {
+            let sel = selection.lock().unwrap();
+            selected_pids(&sel)
+        };
+        let mut kept: Vec<(u32, ActivePid)> = Vec::with_capacity(feeds.len());
+        for (pid, mut active) in feeds {
+            if wanted.contains(&pid) {
+                kept.push((pid, active));
+            } else {
+                active.stop.store(true, Ordering::Relaxed);
+                if let Some(handle) = active.handle.take() {
+                    reaping.push(handle);
+                }
+                println!("share-audio: stopped capture for app pid {pid}");
+            }
+        }
+        feeds = kept;
+        reaping.retain(|h| !h.is_finished());
+        for pid in wanted {
+            // A dead feed stays in the map while its PID is selected: no
+            // respawn loop for an exited process (that PID will never
+            // come back; a relaunched app is a new key).
+            if feeds.iter().any(|(p, _)| *p == pid) {
+                continue;
+            }
+            let feed = Arc::new(PlayerFeed::new());
+            let feed_stop = Arc::new(AtomicBool::new(false));
+            let thread_stop = feed_stop.clone();
+            let thread_feed = feed.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("parley-share-audio-{pid}"))
+                .spawn(move || {
+                    if let Err(e) = one_player_capture(thread_stop, pid, thread_feed.clone()) {
+                        eprintln!("share-audio: pid {pid}: {e}");
+                    }
+                    thread_feed.alive.store(false, Ordering::Relaxed);
+                });
+            match spawned {
+                Ok(handle) => {
+                    println!("share-audio: capturing app pid {pid}");
+                    feeds.push((
+                        pid,
+                        ActivePid {
+                            feed,
+                            stop: feed_stop,
+                            handle: Some(handle),
+                        },
+                    ));
+                }
+                Err(e) => {
+                    // Keep a dead entry so a failed spawn is not retried
+                    // every loop iteration; deselecting and reselecting
+                    // the app is what resets it.
+                    eprintln!("share-audio: pid {pid} thread: {e}");
+                    feed.alive.store(false, Ordering::Relaxed);
+                    feeds.push((
+                        pid,
+                        ActivePid {
+                            feed,
+                            stop: feed_stop,
+                            handle: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        // --- 10 ms mix clock ---
         let due = (clock.elapsed().as_secs_f64() * 100.0).floor() as u32;
         if due == 0 {
             std::thread::sleep(Duration::from_millis(2));
@@ -1078,29 +1168,30 @@ fn players_capture_thread(
         }
         for _ in 0..steps {
             mix.fill(0.0);
-            let mut alive = false;
-            for feed in &feeds {
-                if feed.alive.load(Ordering::Relaxed) {
-                    alive = true;
-                }
-                feed.drain_into(&mut mix);
-            }
-            if !alive && feeds.iter().all(|f| f.is_empty()) {
-                break 'mix;
+            for (_, active) in &feeds {
+                active.feed.drain_into(&mut mix);
             }
             // The mux is gone (share ended) or behind; dropping is right
-            // for live audio.
+            // for live audio. Silence is still sent when nothing is
+            // selected: the audio track stays alive for a later toggle.
             let _ = sys_tx.try_send(mix.clone());
         }
     }
-    for handle in handles {
+    for (_, mut active) in feeds {
+        active.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = active.handle.take() {
+            let _ = handle.join();
+        }
+    }
+    for handle in reaping {
         let _ = handle.join();
     }
     Ok(())
 }
 
 /// One app's loopback client. Its samples are appended to `feed`, which
-/// the mixer drains on its own clock.
+/// the mixer drains on its own clock. `stop` is per-app so deselecting
+/// one app ends only its capture thread.
 fn one_player_capture(
     stop: Arc<AtomicBool>,
     pid: u32,
@@ -1249,10 +1340,6 @@ impl PlayerFeed {
             mix[i] = (mix[i] + sample).clamp(-1.0, 1.0);
         }
     }
-
-    fn is_empty(&self) -> bool {
-        self.queue.lock().unwrap().is_empty()
-    }
 }
 
 // ---- application list for the share dialog ----
@@ -1311,6 +1398,7 @@ fn list_audio_players_mta() -> Result<Vec<super::AudioPlayer>, String> {
         let app = exe.trim_end_matches(".exe").to_string();
         players.push(super::AudioPlayer {
             id: pid,
+            key: format!("pid:{pid}"),
             name: format!("{exe}#{pid}"),
             app,
             description: format!("PID {pid}"),
@@ -1360,7 +1448,10 @@ mod tests {
         let mut mix = vec![0.0; 4];
         feed.drain_into(&mut mix);
         assert_eq!(mix, vec![0.25, -0.25, 0.5, 0.5]);
-        assert!(!feed.is_empty(), "the rest stays for the next step");
+        assert!(
+            !feed.queue.lock().unwrap().is_empty(),
+            "the rest stays for the next step"
+        );
     }
 
     #[test]
@@ -1382,5 +1473,30 @@ mod tests {
         let queue = feed.queue.lock().unwrap();
         assert_eq!(queue.len(), FEED_CAP_SAMPLES);
         assert_eq!(queue.front(), Some(&1.0));
+    }
+
+    #[test]
+    fn only_enabled_pid_keys_become_capture_targets() {
+        let sel = ShareAudioSelection {
+            enabled: true,
+            keys: vec![
+                "pid:42".to_string(),
+                "pid:7".to_string(),
+                "pid:42".to_string(),
+                "app:firefox".to_string(),
+                "pid:0".to_string(),
+                format!("pid:{}", std::process::id()),
+            ],
+        };
+        assert_eq!(selected_pids(&sel), vec![7, 42]);
+        // Off, or no keys: silence — never the default output.
+        assert!(
+            selected_pids(&ShareAudioSelection {
+                enabled: false,
+                keys: sel.keys.clone(),
+            })
+            .is_empty()
+        );
+        assert!(selected_pids(&ShareAudioSelection::default()).is_empty());
     }
 }

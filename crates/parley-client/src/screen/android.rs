@@ -19,7 +19,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use super::{PreviewSink, ShareController, ShareHandle, ShareOptions, ToEncoder, encoder_thread};
+use super::{
+    PreviewSink, ShareController, ShareControls, ShareHandle, ShareOptions, ToEncoder,
+    encoder_thread,
+};
 use crate::ShareEvent;
 
 /// Shared with the JNI entry points. The sender is held here for the life
@@ -312,6 +315,8 @@ fn start_internal(
         });
     }
 
+    let controls = ShareControls::new(&options, None);
+    let controls_for_encoder = controls.clone();
     let enc_handle = match std::thread::Builder::new()
         .name("parley-android-encode".into())
         .spawn(move || {
@@ -325,6 +330,7 @@ fn start_internal(
                 capture_drops,
                 die_tx,
                 options,
+                controls_for_encoder,
                 None,
                 preview,
                 moq,
@@ -363,7 +369,7 @@ fn start_internal(
         }
     });
 
-    Ok((handle, ShareController { stop_tx }))
+    Ok((handle, ShareController { stop_tx, controls }))
 }
 
 /// Screen-share entry point, matching the Linux/Windows signature. Android
