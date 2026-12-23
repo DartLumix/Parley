@@ -94,9 +94,10 @@ impl ShareKind {
 }
 
 /// One encoded H.264 access unit. `keyframe` starts a new MoQ group.
-/// Timestamp and duration are stamped when the capture thread enqueues
-/// the frame, not when the writer drains its queue: a burst drain then
-/// keeps the real capture cadence instead of compressing timestamps.
+/// Timestamp and nominal duration are stamped when the capture thread
+/// enqueues the frame, not when the writer drains its queue: a burst drain
+/// then keeps the real capture cadence instead of compressing timestamps.
+/// The writer trims the duration so it ends where the next frame starts.
 pub struct VideoFrame {
     pub keyframe: bool,
     pub data: Vec<u8>,
@@ -423,6 +424,12 @@ async fn video_writer(
     closed: Arc<AtomicBool>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    // Hold one encoded frame until the next arrives, so the held frame's
+    // duration ends where the next frame starts. Writing the full nominal
+    // interval when a forced or periodic keyframe follows sooner pushed the
+    // closed group's end past that keyframe, and moq-mux refused the keyframe
+    // with "frame timestamp is below the live edge".
+    let mut pending: Option<VideoFrame> = None;
     loop {
         let frame = tokio::select! {
             biased;
@@ -432,21 +439,62 @@ async fn video_writer(
                 None => break,
             },
         };
-        let duration = moq_net::Timestamp::from_micros(frame.duration_micros).ok();
-        if let Err(e) = video.write(Frame {
-            timestamp: frame.timestamp,
-            duration,
-            payload: Bytes::from(frame.data),
-            keyframe: frame.keyframe,
-        }) {
-            eprintln!("share: MoQ video write failed: {e}");
-            break;
+        if let Some(previous) = pending.take()
+            && !write_video_frame(&mut video, previous, Some(frame.timestamp))
+        {
+            closed.store(true, Ordering::Relaxed);
+            return;
         }
+        pending = Some(frame);
+    }
+    if let Some(previous) = pending {
+        let _ = write_video_frame(&mut video, previous, None);
     }
     // The sender may stay parked in the UI after the transport died. This
     // flag is what tells it to stop, rather than queueing into a writer that
     // no longer exists.
     closed.store(true, Ordering::Relaxed);
+}
+
+/// Write one encoded frame with the duration that ends at the next frame.
+fn write_video_frame(
+    video: &mut moq_mux::container::Producer<
+        moq_mux::catalog::hang::Container,
+        hang::catalog::VideoConfig,
+    >,
+    frame: VideoFrame,
+    next_timestamp: Option<moq_net::Timestamp>,
+) -> bool {
+    let duration_micros =
+        video_duration_micros(frame.timestamp, frame.duration_micros, next_timestamp);
+    let duration = moq_net::Timestamp::from_micros(duration_micros).ok();
+    if let Err(e) = video.write(Frame {
+        timestamp: frame.timestamp,
+        duration,
+        payload: Bytes::from(frame.data),
+        keyframe: frame.keyframe,
+    }) {
+        eprintln!("share: MoQ video write failed: {e}");
+        return false;
+    }
+    true
+}
+
+/// Duration of one video frame: at most its nominal length, and never past
+/// the timestamp of the frame that follows it. A keyframe can follow the
+/// previous frame by less than the nominal interval; a duration that ignored
+/// that made the group end overshoot the keyframe, which moq-mux rejects as
+/// a timestamp below the live edge.
+fn video_duration_micros(
+    timestamp: moq_net::Timestamp,
+    nominal_micros: u64,
+    next_timestamp: Option<moq_net::Timestamp>,
+) -> u64 {
+    let Some(next) = next_timestamp else {
+        return nominal_micros;
+    };
+    let gap = next.as_micros().saturating_sub(timestamp.as_micros());
+    u64::try_from(gap).unwrap_or(0).min(nominal_micros)
 }
 
 async fn audio_writer(
@@ -913,6 +961,53 @@ mod tests {
                     keyframe: frame.is_multiple_of(AUDIO_GROUP_FRAMES),
                 })
                 .unwrap_or_else(|e| panic!("frame {frame} rejected: {e}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn video_keyframe_shortly_after_a_frame_never_rewinds() {
+        let origin = moq_tokio::origin::spawn();
+        let mut broadcast = origin.create_broadcast("room/1/user/7/screen").unwrap();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+        let track = broadcast
+            .create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+            .unwrap();
+        let mut video = catalog
+            .video(
+                track,
+                moq_mux::catalog::hang::Container::Legacy(Kind::Video),
+                VideoConfig::new(VideoCodec::H264(H264 {
+                    inline: true,
+                    profile: 0x64,
+                    constraints: 0,
+                    level: 0x2a,
+                })),
+            )
+            .unwrap();
+
+        // 30 fps capture timestamps where a forced keyframe arrives 20 ms
+        // after the previous frame, less than the 33 ms nominal duration.
+        // The old writer put that full duration into the group end and the
+        // keyframe was refused as below the live edge.
+        let base = catalog.clock().now().as_micros() as u64;
+        let offsets = [0u64, 20_000, 33_333, 66_666, 70_000];
+        let keyframes = [true, true, false, true, false];
+        for (index, (&offset, &keyframe)) in offsets.iter().zip(keyframes.iter()).enumerate() {
+            let timestamp = moq_net::Timestamp::from_micros(base + offset).unwrap();
+            let next = offsets
+                .get(index + 1)
+                .map(|&next| moq_net::Timestamp::from_micros(base + next).unwrap());
+            let duration_micros = video_duration_micros(timestamp, 33_333, next);
+            let frame = VideoFrame {
+                keyframe,
+                data: vec![0x00, 0x00, 0x00, 0x01],
+                timestamp,
+                duration_micros,
+            };
+            assert!(
+                write_video_frame(&mut video, frame, next),
+                "frame {index} rejected"
+            );
         }
     }
 

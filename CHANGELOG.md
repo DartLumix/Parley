@@ -74,8 +74,13 @@ can ship on its own.
   channel count now uses an alternate count, preferring the same one.
 - **Video.** The decoder resets to a keyframe on both paths, the assembler
   can require a keyframe, capture timestamps and fps duration follow the
-  capture clock, writers wake on shutdown, room subscriber generations
-  are guarded, and a dead or empty reader retries instead of going quiet.
+  capture clock, a frame's duration stops at the next frame so a forced or
+  periodic keyframe never lands below the MoQ live edge, writers wake on
+  shutdown, room subscriber generations are guarded, and a dead or empty
+  reader retries instead of going quiet.
+- **Shortcuts.** Linux registers Parley's host app id with the desktop
+  portal before it opens a GlobalShortcuts session, so shortcuts bind on
+  xdg-desktop-portal 1.20+ even when the app was started from a shell.
 - **Server.** Sessions expire after 30 days consistently on verify and
   purge; username and password rules are checked in one place; sound
   revisions are monotonic through a new table and migration; a deleted

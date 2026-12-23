@@ -29,10 +29,15 @@ mod imp {
     use crate::frb_generated::StreamSink;
     use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
     use ashpd::desktop::{CreateSessionOptions, Session};
+    use ashpd::AppID;
     use futures_util::StreamExt;
 
     use super::ShortcutBinding;
     use crate::api::session::rt;
+
+    /// The GTK application id (`app/linux/CMakeLists.txt`). The portal matches
+    /// it to the `<id>.desktop` entry that `packaging/install.sh` installs.
+    const PORTAL_APP_ID: &str = "io.github.dartlumix.Parley";
 
     static SINKS: LazyLock<Mutex<Vec<StreamSink<String>>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
@@ -122,7 +127,30 @@ mod imp {
         }
 
         let (proxy, session, stream) = rt().block_on(async {
-            let proxy = GlobalShortcuts::new()
+            // GlobalShortcuts refuses a host app without an app id
+            // (xdg-desktop-portal 1.20+: "An app id is required"). The portal
+            // takes the id only from the D-Bus connection that asks for the
+            // session, and only before that connection made a portal call.
+            // Other portal use in this process (screen capture) shares
+            // ashpd's default connection, so give shortcuts their own
+            // connection and register the id on it first.
+            let connection = ashpd::zbus::Connection::session()
+                .await
+                .map_err(|e| format!("shortcuts: session bus connection failed: {e}"))?;
+            match AppID::try_from(PORTAL_APP_ID) {
+                Ok(app_id) => {
+                    if let Err(e) =
+                        ashpd::register_host_app_with_connection(connection.clone(), app_id).await
+                    {
+                        // Portals older than the host registry do not need it.
+                        eprintln!("shortcuts: host app id registration failed: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("shortcuts: invalid portal app id {PORTAL_APP_ID:?}: {e}");
+                }
+            }
+            let proxy = GlobalShortcuts::with_connection(connection)
                 .await
                 .map_err(|e| format!("global shortcuts portal unavailable: {e}"))?;
             let session = proxy
